@@ -14,6 +14,9 @@ from .adaptive_session import _atomic_json, tensor_report
 from .experiment import read_tool_result
 
 
+LIVE_CONTINUOUS_RELEASED = False  # change only after documented bench acceptance
+
+
 class MCPWindowAdapter:
     def __init__(self, client, *, root, clock_id, mode="mock", timeout_s=15):
         if mode != "mock":
@@ -64,6 +67,76 @@ class MCPWindowAdapter:
         return result
 
 
+class LiveFiniteWindowAdapter(MCPWindowAdapter):
+    """Prepared finite SCPI adapter. Not exposed to live execution in this release.
+
+    A future hardware-qualified release must additionally validate the physical
+    stop, timing, operator load and independent output watchdog. Evidence IDs
+    are provenance, never a substitute for that acceptance.
+    """
+    def __init__(self, client, *, root, clock_id, profile, timeout_s=15):
+        if not LIVE_CONTINUOUS_RELEASED:
+            raise PermissionError("Live continuous release gate is closed")
+        super().__init__(client,root=root,clock_id=clock_id,timeout_s=timeout_s)
+        self.mode="live"
+        self.profile=profile
+        for key in ("bench_validation_id","timing_validation_id","independent_stop_validation_id"):
+            if not isinstance(profile.get(key),str) or not profile[key]:
+                raise ValueError("missing independent commissioning evidence")
+        self.allowed=set(profile["qualified_frequencies_hz"])
+        self.remaining_airtime=float(profile["max_total_burst_seconds"])
+        self.amplitude=float(profile["amplitude_vpk"])
+        if not self.allowed or not 0<self.remaining_airtime<=10 or not 0<self.amplitude<=.05:
+            raise ValueError("invalid operator limits")
+        if profile.get("operator_present") is not True or profile.get("exclusive_scpi_confirmed") is not True:
+            raise PermissionError("operator and exclusive SCPI ownership required")
+        self.ready=False
+
+    async def check(self):
+        status=await self.call("rp_acquisition_status",{})
+        if (status.get("mode")!="live" or status.get("clock_id")!=self.clock_id
+                or status.get("busy") or status.get("stop_latched")
+                or not status.get("allow_tx") or not status.get("allow_rx")
+                or not status.get("live_scpi_enabled")):
+            raise RuntimeError("live instrument identity or permissions mismatch")
+        self.ready=True
+
+    async def acquire(self,frequency_hz):
+        if not LIVE_CONTINUOUS_RELEASED or not self.ready or self.stopped or frequency_hz not in self.allowed:
+            raise PermissionError("unqualified or stopped live acquisition")
+        plan=await self.call("rp_frequency_sweep_plan",{"frequencies_hz":[frequency_hz]})
+        steps=plan["steps"]
+        if len(steps)!=1 or steps[0]["frequency_hz"]!=frequency_hz:
+            raise RuntimeError("invalid finite burst plan")
+        airtime=float(steps[0]["burst_duration_s"])
+        if not 0<airtime<=self.remaining_airtime:
+            raise ValueError("session burst airtime exhausted")
+        # Reserve even if transport fails. Never retry automatically.
+        self.remaining_airtime-=airtime
+        result=await self.call("rp_frequency_sweep",{"frequencies_hz":[frequency_hz],
+            "amplitude_vpk":self.amplitude,"units":"VOLTS","gain1":self.profile["gain1"],
+            "gain2":self.profile["gain2"],"acknowledge_exclusive_scope_and_inputs":True,
+            "acknowledge_rf_output":True})
+        if result.get("complete") is not True or len(result.get("records",[]))!=1:
+            raise RuntimeError("incomplete live capture")
+        rec=result["records"][0]
+        path=Path(rec["path"]).resolve()
+        if not path.is_relative_to(self.root) or not path.is_file():
+            raise RuntimeError("live capture path outside session")
+        c=load_capture(path)
+        if (c.metadata!=rec["metadata"] or c.metadata.get("mode")!="live"
+                or c.metadata.get("clock_id")!=self.clock_id
+                or c.metadata.get("frequency_hz")!=frequency_hz):
+            raise RuntimeError("live capture identity mismatch")
+        return path
+
+    async def stop(self):
+        self.stopped=True
+        if not LIVE_CONTINUOUS_RELEASED or not self.ready:
+            raise PermissionError("live stop path not qualified or identity not checked")
+        return await self.call("rp_instrument_stop",{"acknowledge_exclusive_scope_and_inputs":True})
+
+
 class StopController:
     """Single owner: latch first, bounded request, never infer OFF from timeout."""
     def __init__(self, adapter):
@@ -77,6 +150,8 @@ class StopController:
         self.latched=True
         try:
             reply=await self.adapter.stop()
+            if reply.get("stop_latched") is not True or reply.get("status") not in {"MOCK_STOPPED","SCPI_OFF_READBACK"}:
+                raise RuntimeError("stop incomplete; physical inspection required")
             self.evidence={"status":reply["status"],"stop_latched":reply.get("stop_latched") is True,
                 "output_off_confirmed":reply.get("mode")=="live" and reply.get("output_off_confirmed") is True
                     and reply.get("status")=="SCPI_OFF_READBACK",
@@ -95,7 +170,10 @@ async def run_windows(adapter, fuse, monitor, scheduler, directory, *,
     fuse(path) is an async callback: return qualified observation or raise
     ValueError for a rejected window. Hardware source/pose release is separate.
     """
-    if adapter.mode!="mock" or monitor.mode!="mock":
+    if adapter.mode=="live":
+        if not LIVE_CONTINUOUS_RELEASED or monitor.mode!="replay":
+            raise PermissionError("live commissioning gate closed")
+    elif adapter.mode!="mock" or monitor.mode!="mock":
         raise PermissionError("only mock commissioning enabled")
     if not 0<max_seconds<=300 or not 0<fusion_timeout_s<=30 or type(max_rejected) is not int or max_rejected<1:
         raise ValueError("invalid session budget")
@@ -136,7 +214,7 @@ async def run_windows(adapter, fuse, monitor, scheduler, directory, *,
         raise
     finally:
         evidence=await controller.stop()
-        if evidence["status"]=="STOP_UNCONFIRMED":
+        if evidence["status"]=="STOP_UNCONFIRMED" or (adapter.mode=="live" and not evidence["output_off_confirmed"]):
             decision={"action":"STOP_UNCONFIRMED","reason":"inspect_instrument"}
         _atomic_json(root/"state.json",dict(monitor.snapshot(),terminal=True,next_action=decision,
                     stop=evidence,attempts=scheduler.attempts))
