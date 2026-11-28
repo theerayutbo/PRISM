@@ -5,3 +5,19 @@ Broadband electromagnetic material identification using calibrated EMI responses
 Research hypothesis: find a frequency band that suppresses sensitivity to internal cavities while preserving material discriminability. This is a hypothesis, not an established result.
 
 Initial focus: non-ferrous metal specimens (copper, brass, aluminium), stepped-sine excitation, paired TX/RX measurements, fixed geometry first. Later: optical scanning, pulse induction, and representation comparisons.
+
+## Research documentation
+- [Literature review](docs/literature-review.md)
+- [Roadmap and acceptance gates](docs/roadmap.md)
+- [Measurement protocol](docs/measurement-protocol.md)
+
+## Offline baseline v0.1.0
+Python 3.11+:
+
+```sh
+python -m pip install '.[test]'
+python -m pytest -q
+python -m prism
+````
+
+Modules: `prism.physics` (skin depth, screening threshold, planar surface impedance), `prism.signal` (complex sinusoid fit, current-normalized response and background subtraction), `prism.mpt` (rank-checked symmetric tensor inversion from calibrated fields). CI runs offline tests. No hardware is activated, no real-world performance is claimed, and no unpublished samples or licensed papers are included. Probe qualification, acquisition integration, optical tracking, FEM and classifiers are future milestones.
