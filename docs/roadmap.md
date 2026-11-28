@@ -17,3 +17,6 @@
 
 ## Primary outcomes
 Pre-register paired within-material hollow-vs-solid distance and between-material distance using noise-scaled complex features. Estimate specimen-level bootstrap intervals and choose frequency bands on training/validation data only. Report held-out performance and uncertainty; do not select bands using test labels. Include fixed-geometry direct response baseline before inversion.
+
+## MCP-native integration (v0.1 baseline)
+Adopt [MCP architecture](mcp-architecture.md): RedPitayaCore-MCP for instrument acquisition, Spatial-Tracking-MCP for optical pose, PRISM for ontology and deterministic scientific analysis. Reuse upstream capabilities rather than duplicate drivers. The offline pose join is an initial implementation; synchronized coherent EMI acquisition remains an upstream dependency. Before continuous scan, validate the clock map, camera latency, rigid transforms, pose accuracy and per-frequency observability. Fixed-pose frequency sweep remains the first physical experiment.
