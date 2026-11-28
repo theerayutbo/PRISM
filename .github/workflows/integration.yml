@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: theerayutbo/RedPitayaCore-MCP
-          ref: 4ccc12780a51485432efd39cbf6a473ccac17694
+          ref: 7bb028d4daa3dfc0f10dd9bd2e6270e16d677e71
           path: core
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -46,10 +46,17 @@ jobs:
         run: |
           python -m prism.continuous_mock --config examples/continuous.mock.json --output-dir captures/ci-mcp --core-python "$(which python)" --spatial-python "$(which python)"
           python -m prism.integration_acceptance captures/ci-mcp
+      - name: Incremental MCP mock and latched stop
+        working-directory: prism
+        run: |
+          python -m prism.hardware_mock --config examples/continuous.mock.json --output-dir captures/ci-online --core-python "$(which python)" --spatial-python "$(which python)"
+          python -c 'import json; s=json.load(open("captures/ci-online/session/state.json")); assert s["terminal"] and s["stop"]["status"]=="MOCK_STOPPED" and s["accepted"]>0 and s["status"]!="NUMERICAL_PASS"'
       - name: Retain synthetic integration evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mock-mcp-evidence
-          path: prism/captures/ci-mcp/
+          path: |
+            prism/captures/ci-mcp/
+            prism/captures/ci-online/
           if-no-files-found: ignore
