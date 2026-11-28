@@ -27,5 +27,7 @@ Modules: `prism.physics` (skin depth, screening threshold, planar surface impeda
 - [Spatial-Tracking-MCP](https://github.com/theerayutbo/Spatial-Tracking-MCP): local optical tracking, ChArUco calibration and pose records.
 - [Architecture and validation gates](docs/mcp-architecture.md): Data Fabric → Ontology → Intelligence. `prism.pose_join` implements an offline quality-gated nearest-pose association and separate TX/RX transforms; not hardware synchronization. No physical acquisition or camera is started by PRISM.
 
-## Simulation-assisted measurement quality
+## AI-Assisted Adaptive MPT Measurement (AI-AMPT)
 [Physics Validator](docs/physics-validator.md) adds offline noise-weighted MPT inversion diagnostics, matching reference-tensor comparison, and rank/singular-value-based next-pose recommendations. MPT-Calculator is the planned independent FEM reference provider. The current module accepts explicitly converted reference records, not native solver files; it does not run FEM or report calibrated probabilities.
+
+AI-AMPT is the research workstream for adaptive measurement planning and quality assessment. The initial baseline is deterministic; learned policies and agent orchestration are planned, subject to independent validation.
