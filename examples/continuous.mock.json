@@ -1,0 +1,123 @@
+{
+  "mode": "mock",
+  "frequencies_hz": [
+    100000,
+    1000000
+  ],
+  "windows": 24,
+  "timing": {
+    "max_frame_gap_ns": 120000000,
+    "max_translation_m": 0.005,
+    "max_angle_deg": 2,
+    "max_reprojection_px": 1.5
+  },
+  "signal_quality": {
+    "input1_limit_v": 0.5,
+    "input2_limit_v": 0.5
+  },
+  "background_limits": {
+    "max_distance_m": 0.008,
+    "max_angle_deg": 2,
+    "max_age_ns": 60000000000
+  },
+  "spatial_bin_m": 0.003,
+  "geometry": {
+    "T_probe_tx": [
+      [
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        1
+      ]
+    ],
+    "T_probe_rx": [
+      [
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        1
+      ]
+    ],
+    "tx_loop": {
+      "radius_m": 0.01
+    },
+    "rx_loop": {
+      "radius_m": 0.01
+    },
+    "specimen_center_table_m": [
+      0,
+      0,
+      0
+    ]
+  },
+  "synthetic_calibration": {
+    "100000": {
+      "provenance": "mock only: arbitrary synthetic scale",
+      "reference_v_per_a": [
+        1,
+        0
+      ],
+      "rx_correction": [
+        1,
+        0
+      ],
+      "complex_factor": [
+        1,
+        0
+      ],
+      "component_noise_ohm": 0.000001
+    },
+    "1000000": {
+      "provenance": "mock only: arbitrary synthetic scale",
+      "reference_v_per_a": [
+        1,
+        0
+      ],
+      "rx_correction": [
+        1,
+        0
+      ],
+      "complex_factor": [
+        1,
+        0
+      ],
+      "component_noise_ohm": 0.000001
+    }
+  }
+}
