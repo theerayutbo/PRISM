@@ -1,0 +1,27 @@
+{
+  "mode": "mock",
+  "fixture_id": "mock-fixture",
+  "specimen_id": "mock-specimen",
+  "stationary_fixture_confirmed": true,
+  "frequencies_hz": [
+    100000,
+    1000000,
+    13560000
+  ],
+  "amplitude_vpk": 0.01,
+  "gain1": "LV",
+  "gain2": "LV",
+  "sample_repeats": 3,
+  "air_repeats": 2,
+  "quality": {
+    "start": 512,
+    "stop": 3584,
+    "min_reference_vpk": 0.0001,
+    "max_relative_residual": 0.2,
+    "max_split_disagreement": 0.1,
+    "input1_limit_v": 0.5,
+    "input2_limit_v": 0.5
+  },
+  "max_air_drift_ratio": 0.01,
+  "calibration": null
+}
