@@ -1,0 +1,15 @@
+{
+  "geometry": "sphere.geo",
+  "alpha_m": 0.01,
+  "frequencies_hz": [
+    100000,
+    200000,
+    500000,
+    1000000
+  ],
+  "order": 2,
+  "mesh_size": 3,
+  "use_pod": false,
+  "pod_points": 13,
+  "timeout_s": 900
+}
