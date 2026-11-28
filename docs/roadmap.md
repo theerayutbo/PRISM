@@ -28,3 +28,6 @@ Compare fixed scanning, deterministic adaptive design, simulation-assisted desig
 
 ## Fixed-pose pilot implementation
 Instrument ownership remains upstream in RedPitayaCore-MCP. NPZ import, bracketing air correction, complex current-reference/RX calibration, local MCP capture orchestration and synthetic regression tests are implemented. See [day-one runbook](day-one-bench.md). Before live use, verify the actual SCPI server, common trigger, output stop, units, headroom, phase calibration and bench repeatability. Full MPT and camera synchronization are not gates for collecting fixed-pose spectra.
+
+## P1 spatial pilot implementation
+Spatial-Tracking-MCP now generates metric printable ArUco and ChArUco sheets. PRISM adds circular-loop field quadrature and stationary multi-pose MPT inversion with optional reference comparison and candidate pose ranking. See [spatial MPT contract](spatial-mpt.md). Manual pairing of pose logs and fixed-pose spectra is deliberate; independent calibration, real coil validation, continuous timing and automated acquisition remain open.
