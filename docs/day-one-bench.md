@@ -54,7 +54,10 @@ decimal frequency strings. Each frequency has complex [real,imag] values for
 reference_v_per_a (recorded IN2 volts / actual TX amperes) and rx_correction
 (true RX volts / recorded IN1 volts). Obtain both independently using the same
 gain, sample rate, cables, sensing chain and fixture; no default unity factors
-for real measurements. This produces background-corrected transfer impedance,
+for real measurements. In live mode each frequency entry must also contain an
+instrument_settings object matching capture metadata: decimation, sample_rate_hz,
+units, gain1, gain2, requested_amplitude_vpk, averaging and burst_cycles.
+This produces background-corrected transfer impedance,
 not calibrated MPT. Coil fields, induction factor and reference specimen
 calibration are additional steps.
 
