@@ -70,3 +70,27 @@ class OnlineMockFusion:
             raise PermissionError("live window not enabled")
         poses=await self.pose_log.through(meta["synthetic_end_ns"])
         return fuse_capture(path,poses,self.background,self.config)
+
+
+class OnlineLiveFusion:
+    """Staged recorded-live fusion adapter for future hardware commissioning.
+
+    This class can process existing data but never enables acquisition.
+    Air map, timing and calibration evidence must be externally qualified.
+    """
+    def __init__(self,pose_log,background,config,timing):
+        if config.get("mode")!="recorded_live":
+            raise ValueError("recorded-live configuration required")
+        self.pose_log=pose_log
+        self.background=background
+        self.config=config
+        self.timing=timing
+
+    async def __call__(self,path):
+        from .live_timing import possible_window
+        from .live_replay import fuse_recorded
+        meta=load_capture(path).metadata
+        _,end=possible_window(meta,self.timing)
+        # Pose time + calibrated offset maps into capture clock.
+        poses=await self.pose_log.through(end-self.timing["camera_offset_ns"])
+        return fuse_recorded(path,poses,self.background,self.config,self.timing)
