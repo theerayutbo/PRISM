@@ -1,0 +1,19 @@
+# Research roadmap
+## H1–H4
+- H1: paired solid/hollow specimens with matched exterior show decreasing calibrated response difference over some frequency band.
+- H2: inter-material separation remains measurable in that band; a high-frequency loss of sensitivity is an explicit competing hypothesis.
+- H3: direct complex response or learned waveform features may match tensor features for fixed geometry; tensors may improve pose robustness.
+- H4: vision-referenced scanning can recover a stable full tensor if the field model is valid and the design matrix well-conditioned.
+
+## Milestones and acceptance gates
+1. Offline physics: skin depth and finite-thickness screening calculations; synthetic phasor and tensor recovery unit tests. No measured evidence.
+2. Bench qualification: identify probe, measure impedance/return loss and transfer function; verify current sensing and receiver linearity across frequency, safe levels and cable phase. Gate: repeatable background and calibrated reference response with uncertainty.
+3. Fixed-pose FD pilot: sweep overlapping 100 Hz–100 kHz reference band where hardware supports it, then 100 kHz–1 MHz, 1–5 MHz, 5–20 MHz only where qualified; include 13.56 MHz as exploratory. Start with paired solid/hollow samples, thickness series and measured conductivity standards. Gate: independent repeats, quantified drift/SNR and matched-pair effect sizes.
+4. FEM: use MPT-Calculator or a verified eddy-current/full-wave solver as appropriate. Sweep conductivity, wall thickness and outer dimensions separately; mesh convergence including skin depth; validate against analytical spheres and reference measurements. Do not call planar screening a 3D FEM simulation.
+5. Optical scan: rigid dual-coil head, table and head markers, calibrated camera, marker-to-coil transform, time alignment. Begin with fixed poses, then freehand/raster/spiral. Gate: pose error propagation, rank six, singular values, condition number and held-out residuals.
+6. TD: independently qualify pulse driver, input protection, current turn-off, ringing and usable gates; retain actual pulse waveform and model finite pulse effects. Compare FD/TD over qualified common bandwidth.
+7. Classification: compare raw waveforms, complex spectra, engineered features, calibrated FD/TD tensors and fusion; grouped nested validation by specimen (and held-out geometry/alloy/session); macro-F1, confusion matrices, repeatability, uncertainty calibration, rejection and measurement time.
+8. Reproducibility: frozen protocol, versioned calibration, synthetic and shareable measured dataset manifests, reproducible figures and manuscript.
+
+## Primary outcomes
+Pre-register paired within-material hollow-vs-solid distance and between-material distance using noise-scaled complex features. Estimate specimen-level bootstrap intervals and choose frequency bands on training/validation data only. Report held-out performance and uncertainty; do not select bands using test labels. Include fixed-geometry direct response baseline before inversion.
