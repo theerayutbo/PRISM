@@ -26,7 +26,7 @@ class FrequencyScheduler:
         rows={r["frequency_hz"]:r for r in snapshot["frequencies"]}
         if set(rows)!=set(self.frequencies_hz):
             raise ValueError("frequency identity mismatch")
-        blocked={"CHECK_MEASUREMENT","INVESTIGATE_REFERENCE"}
+        blocked={"CHECK_MEASUREMENT","INVESTIGATE_REFERENCE","REFERENCE_REQUIRED"}
         if any(r["status"] in blocked for r in rows.values()):
             return {"action":"REVIEW","reason":"measurement_or_reference_anomaly"}
         remaining=[f for f in self.frequencies_hz if rows[f]["status"]!="NUMERICAL_PASS"]
