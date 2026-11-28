@@ -34,3 +34,6 @@ AI-AMPT is the research workstream for adaptive measurement planning and quality
 
 ## Fixed-pose acquisition pilot
 [Day-one bench runbook](docs/day-one-bench.md): use the new RedPitayaCore SCPI instrument MCP, not a duplicated PRISM driver. `python -m prism.experiment capture` orchestrates air-before, sample repeats, air-after in a single local session; mock is default, live requires explicit opt-in and human confirmation each sweep. `python -m prism.experiment process` imports NPZ, checks sinusoid fit/headroom/settling and matched settings, subtracts bracketing background and optionally applies independent complex current-reference/RX calibration. No physical validation or MPT claim from fixed-pose data. Install `python -m pip install -e '.[test,instrument]'` for the optional MCP client.
+
+## Spatial MPT pilot (P1)
+[Stationary spatial MPT](docs/spatial-mpt.md): circular-filament Biot–Savart field model, multi-pose calibrated FD tensor inversion, sampled-pose stationarity checks and numerical candidate-pose ranking. Each pose needs its own matched background and independently qualified calibration. Use `python -m prism.spatial_mpt --config scan.local.json --output tensor-spectrum.json`. Continuous synchronization, actual coil field validation and automatic multi-pose acquisition remain pending.
