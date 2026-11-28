@@ -17,7 +17,7 @@ def ns(v):
     return v
 
 
-def bounded_pose(meta, poses, timing):
+def possible_window(meta, timing):
     if meta.get("mode")!="live" or meta.get("timestamp_source")!="host_command_and_poll_not_hardware_timestamp":
         raise ValueError("expected recorded live SCPI bracket")
     for key in ("validation_id","clock_id","calibration_id","layout_id","pose_session_id"):
@@ -43,6 +43,14 @@ def bounded_pose(meta, poses, timing):
     end=b+post+u+int(np.ceil(n/fs*1e9))
     if end-start>max_window:
         raise ValueError("ADC timing envelope too wide")
+    return start,end
+
+
+def bounded_pose(meta, poses, timing):
+    start,end=possible_window(meta,timing)
+    u=ns(timing["camera_uncertainty_ns"])
+    offset=ns(timing["camera_offset_ns"])
+    gap=ns(timing["max_frame_gap_ns"])
     times=[]; transforms=[]
     for p in poses:
         if (p.get("schema_version")!="1.0" or p.get("clock_id")!=timing["clock_id"]
