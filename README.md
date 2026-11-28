@@ -21,3 +21,8 @@ python -m prism
 ````
 
 Modules: `prism.physics` (skin depth, screening threshold, planar surface impedance), `prism.signal` (complex sinusoid fit, current-normalized response and background subtraction), `prism.mpt` (rank-checked symmetric tensor inversion from calibrated fields). CI runs offline tests. No hardware is activated, no real-world performance is claimed, and no unpublished samples or licensed papers are included. Probe qualification, acquisition integration, optical tracking, FEM and classifiers are future milestones.
+
+## MCP-native integration
+- [RedPitayaCore-MCP](https://github.com/theerayutbo/RedPitayaCore-MCP): instrument control; coherent calibrated dual-channel capture still to be verified/extended.
+- [Spatial-Tracking-MCP](https://github.com/theerayutbo/Spatial-Tracking-MCP): local optical tracking, ChArUco calibration and pose records.
+- [Architecture and validation gates](docs/mcp-architecture.md): Data Fabric → Ontology → Intelligence. `prism.pose_join` implements an offline quality-gated nearest-pose association and separate TX/RX transforms; not hardware synchronization. No physical acquisition or camera is started by PRISM.
