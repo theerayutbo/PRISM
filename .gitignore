@@ -7,3 +7,6 @@ dist/
 data/raw/
 data/private/
 .env
+
+/captures/
+*.local.json
