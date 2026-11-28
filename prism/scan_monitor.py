@@ -22,6 +22,7 @@ class ScanMonitor:
     max_relative_change: float = 0.05
     stable_checks: int = 3
     references: list = field(default_factory=list)
+    require_reference: bool = False
 
     def __post_init__(self):
         if self.mode not in {"mock", "replay"}:
@@ -138,14 +139,17 @@ class ScanMonitor:
                   and d["holdout_rms"] is not None and d["holdout_rms"]<=self.max_residual
                   and d["relative_noise"]<=self.max_relative_noise
                   and d["relative_change"] is not None and d["relative_change"]<=self.max_relative_change)
-            if d["reference"] and d["reference"]["status"]=="INVESTIGATE_MODEL_OR_MEASUREMENT":
+            if good and d["reference"] and d["reference"]["status"]=="INVESTIGATE_MODEL_OR_MEASUREMENT":
                 good=False
                 d["status"]="INVESTIGATE_REFERENCE"
+            elif good and self.require_reference and (not d["reference"] or d["reference"]["status"]!="REFERENCE_CONSISTENT"):
+                good=False
+                d["status"]="REFERENCE_REQUIRED"
             elif good:
                 d["status"]="STABILIZING"
             elif not enough:
                 d["status"]="COLLECTING"
-            elif q["status"]!="INVERSION_CONSISTENT" or d["holdout_rms"]>self.max_residual:
+            elif q["status"]!="INVERSION_CONSISTENT" or d["holdout_rms"] is None or d["holdout_rms"]>self.max_residual:
                 d["status"]="CHECK_MEASUREMENT"
             else:
                 d["status"]="MORE_INFORMATION"
