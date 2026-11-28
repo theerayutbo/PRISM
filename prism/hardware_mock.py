@@ -89,8 +89,17 @@ async def run(config,root,core_python,spatial_python):
                         max_seconds=15,max_rejected=12,
                         stop_requested=lambda:(root/"STOP").exists())
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(pose_call(cam,sid,20.))
+                    pose_result=group.create_task(pose_call(cam,sid,20.))
                     m=group.create_task(measurement())
+                if pose_result.result().get("clock_id")!=clock or Path(pose_result.result()["path"]).resolve()!=pose_path:
+                    raise RuntimeError("sample pose session identity mismatch")
+                final=await adapter.call("rp_acquisition_status",{})
+                if final.get("stop_latched") is not True or final.get("busy"):
+                    raise RuntimeError("mock stop latch not confirmed")
+                before=len(list(raw.glob("*.npz")))
+                denied=await adapter.call("rp_scan_windows",{"frequencies_hz":[freqs[0]],"max_windows":1})
+                if denied.get("complete") is not False or denied.get("status")!="STOP_LATCHED" or len(list(raw.glob("*.npz")))!=before:
+                    raise RuntimeError("mock acquisition proceeded after stop")
                 return m.result()
             finally:
                 # If failure happens before run_windows owns stop, latch here.
