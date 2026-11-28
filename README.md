@@ -53,3 +53,6 @@ See [software handoff and hardware acceptance](docs/software-handoff.md). Run `p
 
 ## Four-package validation follow-up
 Cross-repository mock CI is configured in [integration.yml](.github/workflows/integration.yml), pinned to reviewed Core and Spatial commits. Full CI and actual MCP transport are not yet verified. Generate 54 unsolved material/shape/refinement FEM cases using `python -m prism.fem_cases --output-dir captures/fem-cases`. The local generator tests passed; actual Netgen/NGSolve runs remain pending. Run grouped classification via `python -m prism.material_benchmark --output-dir captures/classification-demo` after installing the classification extra. Local targeted tests: 10 passed, including FEM case-generation and classification checks; this is not the full repository suite. See [software handoff](docs/software-handoff.md).
+
+## Hardware interface staging
+[Hardware interface handoff](docs/hardware-interface-handoff.md): actual online mock MCP adapter, incremental pose stream, recorded-live calibration/timing fusion and stop controller. Run `python -m prism.hardware_mock` with local Core and Spatial Python environments. Live finite-window path is staged behind a closed hardware release gate. Four targeted timing/pose-log tests passed; actual MCP transport and board behavior not yet qualified.
