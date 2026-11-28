@@ -64,9 +64,9 @@ const el=id=>document.getElementById(id);
 let paused=false,busy=false;
 el('pause').onclick=()=>{paused=!paused;el('pause').textContent=paused?'Resume replay':'Pause replay'};
 function render(d){
-  const passed=d.status==='NUMERICAL_PASS';
+  const passed=d.status==='NUMERICAL_PASS'&&(!d.terminal||d.next_action?.action==='STOP_NUMERICAL_PASS');
   el('mode').textContent=d.mode==='mock'?'SYNTHETIC DEMO':'RECORDED REPLAY';
-  el('status').textContent=passed?'Numerical quality passed':d.waiting_for_producer?'Waiting for mock producer':d.terminal?'Session ended — review result':d.source_exhausted?'Replay ended — review data':'Keep scanning';
+  el('status').textContent=d.next_action?.action==='STOP_UNCONFIRMED'?'Stop unconfirmed — inspect instrument':passed?'Numerical quality passed':d.waiting_for_producer?'Waiting for mock producer':d.terminal?'Session ended — review result':d.source_exhausted?'Replay ended — review data':'Keep scanning';
   el('status').className='status'+(passed?' ok':'');
   const bad=d.frequencies.find(f=>f.status==='INVESTIGATE_REFERENCE'||f.status==='CHECK_MEASUREMENT'||f.status==='REFERENCE_REQUIRED');
   el('instruction').textContent=passed?'Enough data for numerical inversion. Review calibration and independent validation before accepting physical results.':bad?'Check measurement quality or simulation assumptions before adding data.':'Sweep across different radii and angles. Add independent observations at frequencies that have not passed.';
