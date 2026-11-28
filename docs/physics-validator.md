@@ -1,4 +1,4 @@
-# PRISM Physics Validator — simulation-assisted measurement quality
+# PRISM Physics Validator — AI-Assisted Adaptive MPT Measurement (AI-AMPT)
 
 ## Purpose
 Use independent forward FEM references as a plausibility check, not a ground truth oracle for unknown scrap. Distinguish inversion observability, measurement consistency, and simulation agreement. Never overwrite unconstrained measured tensors with a best-fit simulation or claim a percentage probability of correctness without independent calibration.
@@ -34,3 +34,6 @@ Use solid/hollow pairs and conductivity standards first. Build a reference ensem
 
 ## Status
 Offline numerical diagnostics, reference contract and synthetic tests added. Actual solver integration, reference dataset, calibration, uncertainty envelope, continuous acquisition and experimental validation remain open.
+
+## AI-AMPT closed loop
+Measure → Validate → Recommend → Re-measure → update evidence. The current weighted inversion, reference comparison and next-pose ranking are deterministic baseline methods, not trained AI. Future AI agent orchestrates qualified tools, and learned adaptive policies may be compared against numerical experimental design. Preserve raw observations, independent validation, operator control and explicit stopping criteria.
