@@ -40,3 +40,6 @@ AI-AMPT is the research workstream for adaptive measurement planning and quality
 
 ## AI-AMPT fingerprint-style continuous scan UI
 Run `python -m prism.scan_dashboard` and open http://127.0.0.1:8765 for a local synthetic demonstration. The incremental monitor evaluates independent pose coverage, per-frequency rank, condition, residuals, monitoring holdout, noise-only uncertainty and tensor stability. Green means numerical sufficiency only. Recorded replay is supported; real continuous acquisition is not yet enabled. See [continuous scan design and hardware gates](docs/continuous-scan.md).
+
+## Concurrent MCP mock integration
+[Continuous integration pilot](docs/continuous-integration.md) connects bounded synthetic RedPitayaCore windows and flushed Spatial MCP pose logs on one local clock, then checks motion, signal and spatial background before replay in AI-AMPT. Real continuous RF acquisition remains blocked pending hardware timing and safety qualification. Run `python -m prism.continuous_mock` with the documented mock config and local Python environments.
