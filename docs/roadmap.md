@@ -31,3 +31,6 @@ Instrument ownership remains upstream in RedPitayaCore-MCP. NPZ import, bracketi
 
 ## P1 spatial pilot implementation
 Spatial-Tracking-MCP now generates metric printable ArUco and ChArUco sheets. PRISM adds circular-loop field quadrature and stationary multi-pose MPT inversion with optional reference comparison and candidate pose ranking. See [spatial MPT contract](spatial-mpt.md). Manual pairing of pose logs and fixed-pose spectra is deliberate; independent calibration, real coil validation, continuous timing and automated acquisition remain open.
+
+## Continuous scan UX — preferred workflow
+Replace operator-led fixed-position scanning as the eventual UX with freehand acquisition until all numerical gates pass (fingerprint-style coverage and green indicator). Fixed-position remains the reference experiment. Incremental scan monitor, local mock/replay dashboard and regression tests implemented. Next: bounded concurrent acquisition, validated timing and motion budgets, spatial background map, per-frequency integration, and safe operator-supervised stop; see [continuous scan plan](continuous-scan.md).
