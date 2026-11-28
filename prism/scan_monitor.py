@@ -65,7 +65,7 @@ class ScanMonitor:
         f = row.get("frequency_hz")
         group = row.get("spatial_group")
         role = row.get("role")
-        if (not isinstance(ident,str) or not ident or ident in self.seen or f not in self.data
+        if (not isinstance(ident,str) or not ident or ident in self.seen or type(f) is not int or f not in self.data
                 or not isinstance(group,str) or not group or role not in {"fit","holdout"}):
             self.reject("identity_or_frequency")
             return False
