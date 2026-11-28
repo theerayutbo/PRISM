@@ -37,3 +37,6 @@ AI-AMPT is the research workstream for adaptive measurement planning and quality
 
 ## Spatial MPT pilot (P1)
 [Stationary spatial MPT](docs/spatial-mpt.md): circular-filament Biot–Savart field model, multi-pose calibrated FD tensor inversion, sampled-pose stationarity checks and numerical candidate-pose ranking. Each pose needs its own matched background and independently qualified calibration. Use `python -m prism.spatial_mpt --config scan.local.json --output tensor-spectrum.json`. Continuous synchronization, actual coil field validation and automatic multi-pose acquisition remain pending.
+
+## AI-AMPT fingerprint-style continuous scan UI
+Run `python -m prism.scan_dashboard` and open http://127.0.0.1:8765 for a local synthetic demonstration. The incremental monitor evaluates independent pose coverage, per-frequency rank, condition, residuals, monitoring holdout, noise-only uncertainty and tensor stability. Green means numerical sufficiency only. Recorded replay is supported; real continuous acquisition is not yet enabled. See [continuous scan design and hardware gates](docs/continuous-scan.md).
