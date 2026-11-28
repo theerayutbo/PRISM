@@ -117,14 +117,44 @@ def load_bank(path):
     return bank
 
 
+def build_bank(manifest, *, base_dir="."):
+    """Build a multi-case bank from previously computed FEM sweeps."""
+    base=Path(base_dir)
+    targets=manifest["frequencies_hz"]
+    runs=manifest["runs"]
+    if not isinstance(runs,list) or not runs:
+        raise ValueError("at least one simulation run required")
+    records=[]
+    seen=set()
+    for run in runs:
+        meta=json.loads((base/run["metadata"]).read_text())
+        rows=import_sweep(base/run["data_dir"],meta,targets)
+        for r in rows:
+            key=(r["reference_id"],r["frequency_hz"],r["frame_id"])
+            if key in seen:
+                raise ValueError("duplicate reference/frequency/frame")
+            seen.add(key)
+            records.append(r)
+    return records
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--data-dir",required=True)
-    p.add_argument("--metadata",required=True)
-    p.add_argument("--frequencies",nargs="+",type=int,required=True)
+    p.add_argument("--data-dir")
+    p.add_argument("--metadata")
+    p.add_argument("--frequencies",nargs="+",type=int)
+    p.add_argument("--manifest",help="Multi-run reference bank manifest")
     p.add_argument("--output",required=True)
     a=p.parse_args()
-    rows=import_sweep(a.data_dir,json.loads(Path(a.metadata).read_text()),a.frequencies)
+    if a.manifest:
+        if a.data_dir or a.metadata or a.frequencies:
+            p.error("--manifest cannot be combined with single-sweep options")
+        m=Path(a.manifest)
+        rows=build_bank(json.loads(m.read_text()),base_dir=m.parent)
+    else:
+        if not (a.data_dir and a.metadata and a.frequencies):
+            p.error("--data-dir, --metadata and --frequencies required")
+        rows=import_sweep(a.data_dir,json.loads(Path(a.metadata).read_text()),a.frequencies)
     with Path(a.output).open("x",encoding="utf8") as f:
         json.dump(rows,f,indent=2,allow_nan=False)
     print(f"Imported {len(rows)} reference tensors; FEM not executed")
