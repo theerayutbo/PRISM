@@ -1,0 +1,55 @@
+name: Three-repository mock integration
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mock-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RP_MODE: mock
+      RP_ALLOW_TX: 'false'
+      RP_ALLOW_RX: 'false'
+      RP_ALLOW_SCPI: 'false'
+      SPATIAL_MODE: mock
+      SPATIAL_ALLOW_CAMERA: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: prism
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: theerayutbo/RedPitayaCore-MCP
+          ref: 4ccc12780a51485432efd39cbf6a473ccac17694
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: theerayutbo/Spatial-Tracking-MCP
+          ref: d6c5a117c221ea5faa7ab8b999b7371c287ee83c
+          path: spatial
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install './core[dev]' './spatial[test]' './prism[test,instrument,classification]'
+      - run: cd core && python -m pytest -q
+      - run: cd spatial && python -m pytest -q
+      - run: cd prism && python -m pytest -q
+      - name: Actual stdio MCP integration (mock only)
+        working-directory: prism
+        run: |
+          python -m prism.continuous_mock --config examples/continuous.mock.json --output-dir captures/ci-mcp --core-python "$(which python)" --spatial-python "$(which python)"
+          python -m prism.integration_acceptance captures/ci-mcp
+      - name: Retain synthetic integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mock-mcp-evidence
+          path: prism/captures/ci-mcp/
+          if-no-files-found: ignore
