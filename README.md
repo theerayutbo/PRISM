@@ -50,3 +50,6 @@ Run `python -m prism.scan_dashboard` and open http://127.0.0.1:8765 for a local 
 ## Adaptive scan commissioning
 
 See [software handoff and hardware acceptance](docs/software-handoff.md). Run `python -m prism.adaptive_session --raw-mock --output-dir captures/raw-demo` and `python -m prism.scan_dashboard --session-dir captures/raw-demo` in separate terminals. The targeted offline raw-to-MPT adaptive workflow has passed; actual FEM, the full CI suite, and live continuous hardware integration remain unverified.
+
+## Four-package validation follow-up
+Cross-repository mock CI is configured in [integration.yml](.github/workflows/integration.yml), pinned to reviewed Core and Spatial commits. Full CI and actual MCP transport are not yet verified. Generate 54 unsolved material/shape/refinement FEM cases using `python -m prism.fem_cases --output-dir captures/fem-cases`. The local generator tests passed; actual Netgen/NGSolve runs remain pending. Run grouped classification via `python -m prism.material_benchmark --output-dir captures/classification-demo` after installing the classification extra. Local targeted tests: 10 passed, including FEM case-generation and classification checks; this is not the full repository suite. See [software handoff](docs/software-handoff.md).
