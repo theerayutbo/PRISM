@@ -1,0 +1,141 @@
+"""Local fingerprint-style scan dashboard: synthetic demo or recorded replay.
+
+No hardware activation, no remote endpoints and no live timing claims.
+"""
+import argparse
+import json
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+
+import numpy as np
+
+from .scan_monitor import ScanMonitor
+
+
+def demo_rows(frequencies):
+    """Synthetic dipole-field observations, NOT experimental or FEM data."""
+    rng=np.random.default_rng(41)
+    truth=np.array([2,3,4,.1,.2,.3])*1e-6*(1+.2j)
+    for i in range(80):
+        r=.015+.00065*i
+        theta=i*2.39996323
+        p=np.array([r*np.cos(theta),r*np.sin(theta),.035])
+        d=-p
+        h=(3*d*d[2]/np.dot(d,d)-np.array([0,0,1]))/np.linalg.norm(d)**3*1e-5
+        x,y,z=h
+        a=np.array([x*x,y*y,z*z,2*x*y,2*x*z,2*y*z])
+        for f in frequencies:
+            sigma=1e-9
+            obs=a@truth*(1+.1*np.log10(f/frequencies[0]))+sigma*(rng.normal()+1j*rng.normal())
+            yield {"schema_version":"1.0","mode":"mock","observation_id":f"{i}:{f}",
+                   "frequency_hz":f,"spatial_group":str(i),"role":"holdout" if i%4==0 else "fit",
+                   "design_row":a.tolist(),"observation":[float(obs.real),float(obs.imag)],
+                   "component_sigma":sigma,"position_table_m":p.tolist(),
+                   **{k:True for k in ("signal_ok","pose_ok","timing_ok","background_ok","calibration_ok","field_model_ok")}}
+
+
+HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PRISM | AI-AMPT</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101820;color:#e8f1f4;font:16px system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center}
+h1{font-size:24px;margin:0}small{color:#abc0c8}h2{margin:0;font-size:19px}
+.panel{border:1px solid #30424c;border-radius:18px;background:#17232d;padding:20px;margin-top:16px}
+.status{font-size:clamp(23px,4vw,34px);font-weight:700;color:#f3c16d}.ok{color:#66e6b0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+canvas{width:100%;aspect-ratio:1;border-radius:12px;background:#111c25;display:block}
+.track{height:8px;border-radius:8px;background:#34444e;margin:12px 0;overflow:hidden}.bar{height:100%;background:#5da5f1;width:0%;transition:width .2s}
+.freq{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #34444e}
+.tag{border:1px solid #57717e;border-radius:20px;padding:5px 10px;font-size:12px}
+button{padding:10px 18px;background:#263d49;color:white;border:1px solid #4e6a77;border-radius:8px;font:inherit;cursor:pointer}
+p{line-height:1.5}.dim{color:#abc0c8}.metric{font-size:24px;font-weight:bold}
+@media(max-width:700px){main{padding:12px}.grid{grid-template-columns:1fr}}
+</style></head><body><main><header><div><h1>PRISM / AI-AMPT</h1><small>Adaptive electromagnetic measurement</small></div><span class="tag" id="mode">OFFLINE</span></header>
+<section class="panel" aria-live="polite"><div id="status" class="status">Keep scanning</div><p id="instruction">Move the probe around the specimen to collect diverse field directions.</p><div class="track"><div id="progress" class="bar"></div></div><small id="coverage"></small></section>
+<div class="grid"><section class="panel"><h2>Measurement map</h2><p class="dim">Accepted XY positions, not a fingerprint image</p><canvas id="map" width="600" height="600" aria-label="Accepted measurement positions"></canvas><p class="dim">Blue: inversion fit · amber: monitoring holdout</p></section>
+<section class="panel"><h2>Frequency quality</h2><div id="frequencies"></div><p>Accepted <span class="metric" id="accepted">0</span> · Rejected <span class="metric" id="rejected">0</span></p><small id="reason"></small><p><button id="pause">Pause replay</button></p></section></div>
+<p class="dim">Green means numerical sufficiency under configured thresholds only. No physical accuracy or material identity is certified. No hardware stop command is issued.</p>
+</main><script>
+const el=id=>document.getElementById(id);
+let paused=false,busy=false;
+el('pause').onclick=()=>{paused=!paused;el('pause').textContent=paused?'Resume replay':'Pause replay'};
+function render(d){
+  const passed=d.status==='NUMERICAL_PASS';
+  el('mode').textContent=d.mode==='mock'?'SYNTHETIC DEMO':'RECORDED REPLAY';
+  el('status').textContent=passed?'Numerical quality passed':d.source_exhausted?'Replay ended — review data':'Keep scanning';
+  el('status').className='status'+(passed?' ok':'');
+  const bad=d.frequencies.find(f=>f.status==='INVESTIGATE_REFERENCE'||f.status==='CHECK_MEASUREMENT');
+  el('instruction').textContent=passed?'Enough data for numerical inversion. Review calibration and independent validation before accepting physical results.':bad?'Check measurement quality or simulation assumptions before adding data.':'Sweep across different radii and angles. Add independent observations at frequencies that have not passed.';
+  el('progress').style.width=(100*d.frequency_pass_count/d.frequency_count)+'%';
+  el('progress').style.background=passed?'#66e6b0':'#5da5f1';
+  el('coverage').textContent=d.frequency_pass_count+' / '+d.frequency_count+' frequency gates passed (not confidence %)';
+  el('accepted').textContent=d.accepted;el('rejected').textContent=d.rejected;
+  el('reason').textContent=Object.entries(d.rejection_reasons).map(([k,v])=>k+': '+v).join(' · ');
+  const list=el('frequencies');list.replaceChildren();
+  for(const f of d.frequencies){const r=document.createElement('div');r.className='freq';
+    const a=document.createElement('span');a.textContent=(f.frequency_hz/1e6).toFixed(3)+' MHz · rank '+f.rank+'/6';
+    const b=document.createElement('span');b.textContent=f.status.replaceAll('_',' ')+' · '+f.fit_count+'/'+f.holdout_count;
+    if(f.status==='NUMERICAL_PASS')b.className='ok';r.append(a,b);list.append(r);}
+  const c=el('map'),ctx=c.getContext('2d'),w=c.width,h=c.height;
+  ctx.clearRect(0,0,w,h);ctx.strokeStyle='#2a4352';ctx.lineWidth=1;
+  for(let r=60;r<=240;r+=60){ctx.beginPath();ctx.arc(w/2,h/2,r,0,2*Math.PI);ctx.stroke()}
+  const max=Math.max(.065,...d.points.map(p=>Math.hypot(...p.position_m.slice(0,2))));
+  for(const p of d.points){const x=w/2+p.position_m[0]/max*250,y=h/2-p.position_m[1]/max*250;
+    ctx.fillStyle=p.role==='fit'?(passed?'#66e6b0':'#5da5f1'):'#f3c16d';ctx.beginPath();ctx.arc(x,y,5,0,2*Math.PI);ctx.fill();}
+  ctx.fillStyle='#e8f1f4';ctx.beginPath();ctx.arc(w/2,h/2,5,0,2*Math.PI);ctx.fill();
+}
+async function tick(){if(paused||busy)return;busy=true;try{const r=await fetch('/state',{cache:'no-store'});if(!r.ok)throw Error('state');render(await r.json())}catch(e){el('status').textContent='Replay connection unavailable'}finally{busy=false}}
+tick();setInterval(tick,300);
+</script></body></html>"""
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--replay",help="JSONL of prequalified replay observations")
+    p.add_argument("--frequencies",nargs="+",type=int,default=[100000,1000000,13560000])
+    p.add_argument("--port",type=int,default=8765)
+    args=p.parse_args()
+    mode="replay" if args.replay else "mock"
+    monitor=ScanMonitor(args.frequencies,mode=mode)
+    if args.replay:
+        path=Path(args.replay)
+        if path.stat().st_size>10_000_000:
+            raise ValueError("replay file too large")
+        rows=iter(json.loads(line) for line in path.read_text().splitlines() if line.strip())
+    else:
+        rows=iter(demo_rows(args.frequencies))
+    exhausted=False
+    last=0.0
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            nonlocal exhausted,last
+            if self.path=="/":
+                body=HTML.encode();typ="text/html; charset=utf-8"
+            elif self.path=="/state":
+                now=time.monotonic()
+                if not exhausted and now-last>=.25 and monitor.snapshot()["status"]!="NUMERICAL_PASS":
+                    for _ in args.frequencies:
+                        try: monitor.ingest(next(rows))
+                        except StopIteration: exhausted=True;break
+                    last=now
+                body=json.dumps(dict(monitor.snapshot(),source_exhausted=exhausted),allow_nan=False).encode()
+                typ="application/json"
+            else:
+                self.send_error(404);return
+            self.send_response(200)
+            self.send_header("Content-Type",typ)
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self,*args):
+            pass
+    with HTTPServer(("127.0.0.1",args.port),Handler) as server:
+        print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}")
+        server.serve_forever()
+
+
+if __name__=="__main__":
+    main()
