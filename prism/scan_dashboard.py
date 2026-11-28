@@ -11,6 +11,8 @@ import time
 import numpy as np
 
 from .scan_monitor import ScanMonitor
+from .adaptive_frequency import FrequencyScheduler
+from .reference_bank import load_bank
 
 
 def demo_rows(frequencies):
@@ -53,7 +55,7 @@ button{padding:10px 18px;background:#263d49;color:white;border:1px solid #4e6a77
 p{line-height:1.5}.dim{color:#abc0c8}.metric{font-size:24px;font-weight:bold}
 @media(max-width:700px){main{padding:12px}.grid{grid-template-columns:1fr}}
 </style></head><body><main><header><div><h1>PRISM / AI-AMPT</h1><small>Adaptive electromagnetic measurement</small></div><span class="tag" id="mode">OFFLINE</span></header>
-<section class="panel" aria-live="polite"><div id="status" class="status">Keep scanning</div><p id="instruction">Move the probe around the specimen to collect diverse field directions.</p><div class="track"><div id="progress" class="bar"></div></div><small id="coverage"></small></section>
+<section class="panel" aria-live="polite"><div id="status" class="status">Keep scanning</div><p id="instruction">Move the probe around the specimen to collect diverse field directions.</p><div class="track"><div id="progress" class="bar"></div></div><small id="coverage"></small><p id="next" class="dim"></p></section>
 <div class="grid"><section class="panel"><h2>Measurement map</h2><p class="dim">Accepted XY positions, not a fingerprint image</p><canvas id="map" width="600" height="600" aria-label="Accepted measurement positions"></canvas><p class="dim">Blue: inversion fit · amber: monitoring holdout</p></section>
 <section class="panel"><h2>Frequency quality</h2><div id="frequencies"></div><p>Accepted <span class="metric" id="accepted">0</span> · Rejected <span class="metric" id="rejected">0</span></p><small id="reason"></small><p><button id="pause">Pause replay</button></p></section></div>
 <p class="dim">Green means numerical sufficiency under configured thresholds only. No physical accuracy or material identity is certified. No hardware stop command is issued.</p>
@@ -66,17 +68,19 @@ function render(d){
   el('mode').textContent=d.mode==='mock'?'SYNTHETIC DEMO':'RECORDED REPLAY';
   el('status').textContent=passed?'Numerical quality passed':d.source_exhausted?'Replay ended — review data':'Keep scanning';
   el('status').className='status'+(passed?' ok':'');
-  const bad=d.frequencies.find(f=>f.status==='INVESTIGATE_REFERENCE'||f.status==='CHECK_MEASUREMENT');
+  const bad=d.frequencies.find(f=>f.status==='INVESTIGATE_REFERENCE'||f.status==='CHECK_MEASUREMENT'||f.status==='REFERENCE_REQUIRED');
   el('instruction').textContent=passed?'Enough data for numerical inversion. Review calibration and independent validation before accepting physical results.':bad?'Check measurement quality or simulation assumptions before adding data.':'Sweep across different radii and angles. Add independent observations at frequencies that have not passed.';
   el('progress').style.width=(100*d.frequency_pass_count/d.frequency_count)+'%';
   el('progress').style.background=passed?'#66e6b0':'#5da5f1';
   el('coverage').textContent=d.frequency_pass_count+' / '+d.frequency_count+' frequency gates passed (not confidence %)';
+  const next=d.next_action;
+  el('next').textContent=next.action==='MEASURE'?'Suggested frequency: '+(next.frequency_hz/1e6).toFixed(3)+' MHz · '+next.reason.replaceAll('_',' '):next.action==='REVIEW'?'Review required before further measurement':next.action==='STOP_BUDGET'?'Advisory attempt budget exhausted':'All numerical frequency gates passed';
   el('accepted').textContent=d.accepted;el('rejected').textContent=d.rejected;
   el('reason').textContent=Object.entries(d.rejection_reasons).map(([k,v])=>k+': '+v).join(' · ');
   const list=el('frequencies');list.replaceChildren();
   for(const f of d.frequencies){const r=document.createElement('div');r.className='freq';
     const a=document.createElement('span');a.textContent=(f.frequency_hz/1e6).toFixed(3)+' MHz · rank '+f.rank+'/6';
-    const b=document.createElement('span');b.textContent=f.status.replaceAll('_',' ')+' · '+f.fit_count+'/'+f.holdout_count;
+    const b=document.createElement('span');b.textContent=f.status.replaceAll('_',' ')+' · '+f.fit_count+'/'+f.holdout_count+(f.reference?' · '+f.reference.status.replaceAll('_',' '):'');
     if(f.status==='NUMERICAL_PASS')b.className='ok';r.append(a,b);list.append(r);}
   const c=el('map'),ctx=c.getContext('2d'),w=c.width,h=c.height;
   ctx.clearRect(0,0,w,h);ctx.strokeStyle='#2a4352';ctx.lineWidth=1;
@@ -96,33 +100,79 @@ def main():
     source=p.add_mutually_exclusive_group()
     source.add_argument("--replay",help="JSONL of prequalified replay observations")
     source.add_argument("--mock-replay",help="JSONL from synthetic MCP integration")
+    source.add_argument("--mock-follow",help="Follow append-only synthetic observation JSONL")
+    p.add_argument("--reference-bank",help="Converted reference bank JSON")
+    p.add_argument("--require-reference",action="store_true")
     p.add_argument("--frequencies",nargs="+",type=int,default=[100000,1000000,13560000])
     p.add_argument("--port",type=int,default=8765)
     args=p.parse_args()
     mode="replay" if args.replay else "mock"
-    monitor=ScanMonitor(args.frequencies,mode=mode)
+    if args.require_reference and not args.reference_bank:
+        p.error("--require-reference needs --reference-bank")
+    monitor=ScanMonitor(args.frequencies,mode=mode,
+        references=load_bank(args.reference_bank) if args.reference_bank else [],
+        require_reference=args.require_reference)
+    scheduler=FrequencyScheduler(args.frequencies)
+    follow_path=Path(args.mock_follow) if args.mock_follow else None
+    offset=0
     if args.replay or args.mock_replay:
         path=Path(args.replay or args.mock_replay)
         if path.stat().st_size>10_000_000:
             raise ValueError("replay file too large")
         rows=iter(json.loads(line) for line in path.read_text().splitlines() if line.strip())
-    else:
+    elif follow_path is None:
         rows=iter(demo_rows(args.frequencies))
+    else:
+        rows=iter(())
     exhausted=False
     last=0.0
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            nonlocal exhausted,last
+            nonlocal exhausted,last,offset
             if self.path=="/":
                 body=HTML.encode();typ="text/html; charset=utf-8"
             elif self.path=="/state":
                 now=time.monotonic()
                 if not exhausted and now-last>=.25 and monitor.snapshot()["status"]!="NUMERICAL_PASS":
-                    for _ in args.frequencies:
-                        try: monitor.ingest(next(rows))
-                        except StopIteration: exhausted=True;break
+                    batch=[]
+                    if follow_path is not None:
+                        if follow_path.exists():
+                            if follow_path.stat().st_size>10_000_000 or follow_path.stat().st_size<offset:
+                                exhausted=True
+                                monitor.reject("follow_size_or_truncation")
+                            else:
+                                with follow_path.open("rb") as stream:
+                                    stream.seek(offset)
+                                    for _ in range(32):
+                                        line=stream.readline(65537)
+                                        if len(line)>65536:
+                                            exhausted=True
+                                            monitor.reject("follow_line_too_large")
+                                            break
+                                        if not line.endswith(b"\n"):
+                                            break
+                                        offset=stream.tell()
+                                        try:
+                                            batch.append(json.loads(line))
+                                        except (ValueError,UnicodeError):
+                                            monitor.reject("invalid_follow_json")
+                    else:
+                        for _ in args.frequencies:
+                            try: batch.append(next(rows))
+                            except StopIteration: exhausted=True;break
+                    for row in batch:
+                        if not isinstance(row,dict):
+                            monitor.reject("invalid_observation")
+                            continue
+                        f=row.get("frequency_hz")
+                        if isinstance(f,int) and f in scheduler.attempts:
+                            if scheduler.attempts[f]<scheduler.max_attempts_per_frequency:
+                                scheduler.record_attempt(f)
+                        monitor.ingest(row)
                     last=now
-                body=json.dumps(dict(monitor.snapshot(),source_exhausted=exhausted),allow_nan=False).encode()
+                state=monitor.snapshot()
+                body=json.dumps(dict(state,source_exhausted=exhausted,
+                    next_action=scheduler.recommend(state)),allow_nan=False).encode()
                 typ="application/json"
             else:
                 self.send_error(404);return
