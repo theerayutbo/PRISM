@@ -66,7 +66,7 @@ el('pause').onclick=()=>{paused=!paused;el('pause').textContent=paused?'Resume r
 function render(d){
   const passed=d.status==='NUMERICAL_PASS';
   el('mode').textContent=d.mode==='mock'?'SYNTHETIC DEMO':'RECORDED REPLAY';
-  el('status').textContent=passed?'Numerical quality passed':d.source_exhausted?'Replay ended — review data':'Keep scanning';
+  el('status').textContent=passed?'Numerical quality passed':d.waiting_for_producer?'Waiting for mock producer':d.terminal?'Session ended — review result':d.source_exhausted?'Replay ended — review data':'Keep scanning';
   el('status').className='status'+(passed?' ok':'');
   const bad=d.frequencies.find(f=>f.status==='INVESTIGATE_REFERENCE'||f.status==='CHECK_MEASUREMENT'||f.status==='REFERENCE_REQUIRED');
   el('instruction').textContent=passed?'Enough data for numerical inversion. Review calibration and independent validation before accepting physical results.':bad?'Check measurement quality or simulation assumptions before adding data.':'Sweep across different radii and angles. Add independent observations at frequencies that have not passed.';
@@ -74,7 +74,7 @@ function render(d){
   el('progress').style.background=passed?'#66e6b0':'#5da5f1';
   el('coverage').textContent=d.frequency_pass_count+' / '+d.frequency_count+' frequency gates passed (not confidence %)';
   const next=d.next_action;
-  el('next').textContent=next.action==='MEASURE'?'Suggested frequency: '+(next.frequency_hz/1e6).toFixed(3)+' MHz · '+next.reason.replaceAll('_',' '):next.action==='REVIEW'?'Review required before further measurement':next.action==='STOP_BUDGET'?'Advisory attempt budget exhausted':'All numerical frequency gates passed';
+  el('next').textContent=next.action==='MEASURE'?'Suggested frequency: '+(next.frequency_hz/1e6).toFixed(3)+' MHz · '+next.reason.replaceAll('_',' '):next.action==='REVIEW'?'Review required before further measurement':next.action==='STOP_BUDGET'?'Attempt or time budget exhausted':next.action==='STOP_NUMERICAL_PASS'?'All numerical frequency gates passed':next.action.replaceAll('_',' ');
   el('accepted').textContent=d.accepted;el('rejected').textContent=d.rejected;
   el('reason').textContent=Object.entries(d.rejection_reasons).map(([k,v])=>k+': '+v).join(' · ');
   const list=el('frequencies');list.replaceChildren();
@@ -101,12 +101,14 @@ def main():
     source.add_argument("--replay",help="JSONL of prequalified replay observations")
     source.add_argument("--mock-replay",help="JSONL from synthetic MCP integration")
     source.add_argument("--mock-follow",help="Follow append-only synthetic observation JSONL")
+    source.add_argument("--session-dir",help="Read state from a local adaptive mock producer")
     p.add_argument("--reference-bank",help="Converted reference bank JSON")
     p.add_argument("--require-reference",action="store_true")
     p.add_argument("--frequencies",nargs="+",type=int,default=[100000,1000000,13560000])
     p.add_argument("--port",type=int,default=8765)
     args=p.parse_args()
     mode="replay" if args.replay else "mock"
+    session_dir=Path(args.session_dir).resolve() if args.session_dir else None
     if args.require_reference and not args.reference_bank:
         p.error("--require-reference needs --reference-bank")
     monitor=ScanMonitor(args.frequencies,mode=mode,
@@ -131,6 +133,18 @@ def main():
             nonlocal exhausted,last,offset
             if self.path=="/":
                 body=HTML.encode();typ="text/html; charset=utf-8"
+            elif self.path=="/state" and session_dir is not None:
+                state_path=session_dir/"state.json"
+                if state_path.is_file():
+                    state=json.loads(state_path.read_text())
+                    if state.get("mode")!="mock":
+                        self.send_error(403);return
+                    body=json.dumps(state,allow_nan=False).encode()
+                else:
+                    state=monitor.snapshot()
+                    body=json.dumps(dict(state,terminal=False,waiting_for_producer=True,
+                        next_action=scheduler.recommend(state)),allow_nan=False).encode()
+                typ="application/json"
             elif self.path=="/state":
                 now=time.monotonic()
                 if not exhausted and now-last>=.25 and monitor.snapshot()["status"]!="NUMERICAL_PASS":
