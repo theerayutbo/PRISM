@@ -101,6 +101,14 @@ def process_manifest(manifest, *, base_dir="."):
             c=calibration["frequencies_hz"].get(str(f))
             if c is None:
                 raise ValueError(f"missing calibration at {f} Hz")
+            # Require recorded calibration settings to match the actual instrument
+            # in live mode; a mock fixture may omit them for synthetic tests.
+            cal_settings=c.get("instrument_settings")
+            if mode=="live" or cal_settings is not None:
+                if not isinstance(cal_settings,dict) or any(
+                    cal_settings.get(k)!=allrows[0][0][k] for k in settings
+                ):
+                    raise ValueError(f"calibration instrument settings mismatch at {f} Hz")
             sense=_complex(c["reference_v_per_a"])
             rx=_complex(c["rx_correction"])
             if abs(sense)==0 or abs(rx)==0:
