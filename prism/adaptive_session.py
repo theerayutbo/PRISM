@@ -135,9 +135,17 @@ def main():
     p.add_argument("--interval",type=float,default=.1)
     p.add_argument("--max-attempts",type=int,default=120)
     p.add_argument("--fault",choices=["none","rank"],default="none")
+    p.add_argument("--raw-mock",action="store_true",help="Exercise the raw ADC and pose/background fusion path")
     args=p.parse_args()
     root=Path(args.output_dir)
-    result=run_session(SyntheticSource(args.frequencies,fault=args.fault),
+    if args.raw_mock:
+        if args.fault!="none":
+            p.error("--raw-mock does not support --fault")
+        from .raw_mock_source import RawMockSource
+        source=RawMockSource(args.frequencies,root)
+    else:
+        source=SyntheticSource(args.frequencies,fault=args.fault)
+    result=run_session(source,
         ScanMonitor(args.frequencies),FrequencyScheduler(args.frequencies,args.max_attempts),
         root,stop_requested=lambda:(root/"STOP").exists(),interval_s=args.interval)
     print(result)
