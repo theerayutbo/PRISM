@@ -34,3 +34,6 @@ Spatial-Tracking-MCP now generates metric printable ArUco and ChArUco sheets. PR
 
 ## Continuous scan UX — preferred workflow
 Replace operator-led fixed-position scanning as the eventual UX with freehand acquisition until all numerical gates pass (fingerprint-style coverage and green indicator). Fixed-position remains the reference experiment. Incremental scan monitor, local mock/replay dashboard and regression tests implemented. Next: bounded concurrent acquisition, validated timing and motion budgets, spatial background map, per-frequency integration, and safe operator-supervised stop; see [continuous scan plan](continuous-scan.md).
+
+## P2 native reference and adaptive scheduling implementation
+Native MPT-Calculator sweep CSV import and multi-case bank builder are implemented; actual NGSolve FEM/POD runs, independent mesh/domain evidence and reference spectra are pending. Advisory frequency scheduler prioritizes nonpassing bands, balances attempts, and recommends review or stop. Dashboard can follow appended synthetic observations and show reference status. Hardware producer, continuous live fusion and independent stop/energy interlocks remain pending. See [reference bank guide](reference-bank.md).
