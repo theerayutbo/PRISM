@@ -93,14 +93,16 @@ tick();setInterval(tick,300);
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--replay",help="JSONL of prequalified replay observations")
+    source=p.add_mutually_exclusive_group()
+    source.add_argument("--replay",help="JSONL of prequalified replay observations")
+    source.add_argument("--mock-replay",help="JSONL from synthetic MCP integration")
     p.add_argument("--frequencies",nargs="+",type=int,default=[100000,1000000,13560000])
     p.add_argument("--port",type=int,default=8765)
     args=p.parse_args()
     mode="replay" if args.replay else "mock"
     monitor=ScanMonitor(args.frequencies,mode=mode)
-    if args.replay:
-        path=Path(args.replay)
+    if args.replay or args.mock_replay:
+        path=Path(args.replay or args.mock_replay)
         if path.stat().st_size>10_000_000:
             raise ValueError("replay file too large")
         rows=iter(json.loads(line) for line in path.read_text().splitlines() if line.strip())
