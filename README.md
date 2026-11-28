@@ -43,3 +43,6 @@ Run `python -m prism.scan_dashboard` and open http://127.0.0.1:8765 for a local 
 
 ## Concurrent MCP mock integration
 [Continuous integration pilot](docs/continuous-integration.md) connects bounded synthetic RedPitayaCore windows and flushed Spatial MCP pose logs on one local clock, then checks motion, signal and spatial background before replay in AI-AMPT. Real continuous RF acquisition remains blocked pending hardware timing and safety qualification. Run `python -m prism.continuous_mock` with the documented mock config and local Python environments.
+
+## Native MPT-Calculator reference bank and adaptive scheduling
+[Reference bank guide](docs/reference-bank.md): import Full FEM/POD sweep CSV results, convert angular frequency, phase, units and object orientation, and build multi-case banks with mesh/solver provenance. The dashboard supports optional mandatory references, advisory next-frequency selection and append-only mock observation follow. No solver execution or hardware control is implied.
