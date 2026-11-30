@@ -118,9 +118,9 @@ const LABEL={poses:'Poses',rank:'Rank',condition:'Condition',residual:'Fit resid
 function row(dl,k,v){const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;dl.append(a,b)}
 function render(d){const q=d.sufficiency,ok=!!(q&&q.sufficient&&d.decision.action==='STOP_SUFFICIENT'),bad=['STOP_ERROR','REVIEW'].includes(d.decision.action);
   el('lamp').className='lamp'+(ok?' ok':bad?' bad':'');
-  el('status').textContent=ok?'Sufficient: criteria met':bad?(d.decision.action==='REVIEW'?'Review the signal before continuing':'Session error'):d.decision.action==='STOP_BUDGET'?'Stopped: budget used, criteria not met':'Keep measuring';
+  el('status').textContent=ok?'Sufficient: criteria met':bad?(d.decision.action==='REVIEW'?'Review before continuing':'Session error'):d.decision.action==='STOP_BUDGET'?'Stopped: budget used, criteria not met':'Keep measuring';
   el('mode').textContent=d.mode==='mock'&&d.synthetic_only===true?'SYNTHETIC SESSION':'UNKNOWN SOURCE';
-  el('why').textContent=d.decision.action==='STOP_ERROR'?'Session error: '+d.decision.reason+'. Panels show the last complete state.':q?`${q.passed} of ${q.total} criteria met. ${d.object} (${d.object_source}). ${d.method||''}`:'Collecting the first pose';
+  el('why').textContent=d.decision.action==='STOP_ERROR'?'Session error: '+d.decision.reason+'. Panels show the last complete state.':d.decision.action==='REVIEW'?'Reason: '+d.decision.reason.replaceAll('_',' ')+'.':q?`${q.passed} of ${q.total} criteria met. ${d.object} (${d.object_source}). ${d.method||''}`:'Collecting the first pose';
   const u=el('crit');u.replaceChildren();if(q)for(const k in q.criteria){const c=q.criteria[k],l=document.createElement('li');l.className=c.pass?'pass':'fail';l.title=c.meaning;
     const a=document.createElement('span');const m=document.createElement('span');m.className='mark';m.textContent=c.pass?'✓':'•';a.append(m,LABEL[k]);
     const b=document.createElement('span');const val=Array.isArray(c.value)?(c.value.length?c.value.join(', '):'none'):k==='stability'?`${num(c.value)} (${c.streak??0}/${c.required??'–'})`:num(c.value);

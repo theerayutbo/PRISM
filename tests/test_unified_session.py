@@ -224,6 +224,15 @@ def test_failed_reconstruction_is_not_sufficient(monkeypatch):
     assert s.decision["action"] != "STOP_SUFFICIENT"
 
 
+def test_incomplete_decay_is_reviewed_not_green():
+    s = UnifiedSession(waveform="pulse", object_name="slow_copper_sphere")
+    while s.step():
+        pass
+    st = s.snapshot()
+    assert st["decision"]["action"] == "REVIEW" and "decay_incomplete" in st["decision"]["reason"]
+    assert "mpt" not in st["panels"] and "not complete" in st["panels"]["mpt_refused"]
+
+
 @pytest.mark.parametrize("waveform", ["sine", "chirp", "pulse", "multisine"])
 def test_clock_error_is_seen_by_every_method(waveform, monkeypatch):
     import prism.unified_session as us

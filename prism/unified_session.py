@@ -172,7 +172,12 @@ class UnifiedSession:
 
     def _decide(self, method):
         plan = self.planner.status()
-        if self._gate_state["sufficient"] and self._result is not None:
+        unresolved = (self._result is not None and self._result.domain == "td"
+                      and self._result.quality.get("decay_complete") is not True)
+        if self._gate_state["sufficient"] and unresolved:
+            # More poses cannot help: the gates end before the object has decayed.
+            self.decision = {"action": "REVIEW", "reason": "decay_incomplete_use_longer_gates_or_another_waveform"}
+        elif self._gate_state["sufficient"] and self._result is not None:
             self.decision = {"action": "STOP_SUFFICIENT", "reason": "all_sufficiency_criteria_passed"}
         elif self._gate_state["sufficient"]:
             # Data look sufficient but no tensor came out of them: that is a fault.
