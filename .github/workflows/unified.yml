@@ -1,0 +1,62 @@
+name: Unified MPT validation
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: prism
+          persist-credentials: false
+      # GPL-3.0 upstream. Only its own validation CSV files are read, at test time.
+      - uses: actions/checkout@v4
+        with:
+          repository: theerayutbo/MPT-Calculator
+          ref: ddb99c2abee02b832ede30f8703c4e3a157c5424
+          path: MPT-Calculator
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            Tests/Validation_Standards/**/Data/*.csv
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install './prism[test,classification]'
+      - name: All tests, with real FEM sweeps
+        working-directory: prism
+        shell: bash   # explicit bash adds pipefail, so a failing pytest fails the step
+        env:
+          PRISM_MPT_CALCULATOR: ${{ github.workspace }}/MPT-Calculator
+        run: |
+          python -m pytest -q -rs | tee pytest.log
+          ! grep -q 'no MPT-Calculator checkout' pytest.log
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install '.[classification]'
+      - name: Quick synthetic benchmark with software gates
+        run: python -m prism.unified_benchmark --output-dir captures/benchmark --quick
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: synthetic-benchmark
+          path: captures/benchmark/
+          if-no-files-found: ignore
