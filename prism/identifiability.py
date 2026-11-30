@@ -261,13 +261,11 @@ class Profile:
             if not len(self.on):
                 raise ValueError("these data hold no DC unknown")
             f[self.k], f[self.k+1] = offset/self.on[0], -offset/self.on[0]
-        centre = float(f@self.x)
+        # Rates without any trace in the data stay in the problem under the cap; without a
+        # cap nothing limits them and the functional is unbounded if it depends on them.
         hidden = w*~self.seen
         if self.cap is None:
             f[:self.k] = np.where(self.seen, f[:self.k], 0.0)
-        centre = float(f@self.x)
-        hidden = w*~self.seen
-        f[:self.k] = np.where(self.seen, f[:self.k], 0.0)
         centre = float(f@self.x)
         unit = max(abs(centre), np.max(np.abs(w))*max(self.c.max(), 1e-300), abs(offset)*self._dc_scale(), 1e-300)
 
@@ -430,7 +428,7 @@ def _curve(ax, rows, size, tolerance, possible=True):
     size = np.maximum(np.asarray(size, float), 1e-300)
     with np.errstate(invalid="ignore"):
         ratio = np.where(np.isfinite(lo) & np.isfinite(hi), (hi-lo)/2/size, np.inf)
-    ratio = ratio if possible else np.full(len(ratio), np.inf)
+    ratio = np.where(np.broadcast_to(possible, ratio.shape), ratio, np.inf)
     return IntervalCurve(ax, lo, mid, hi, size, ratio, _grade(ratio, tolerance))
 
 
@@ -486,9 +484,24 @@ def covers(band, wanted):
 def fit_profile(data, *, low_rate, high_rate=None, cap=None, per_decade=PER_DECADE, delta_chi2=4.0):
     # With an amplitude cap the fast side can be left open too; without one it is cut
     # ten times above the window, which is then an assumption.
-    hi = data.window[1]*(10 if cap is None else 100) if high_rate is None else float(high_rate)
+    hi = data.window[1]*(10 if cap is None else 1000) if high_rate is None else float(high_rate)
     low = min(low_rate, data.window[1]/2)
-    return Profile(data, candidate_rates(low, max(hi, 100*low), per_decade=per_decade), delta_chi2=delta_chi2, cap=cap)
+    z = candidate_rates(low, max(hi, 100*low), per_decade=per_decade)
+    p = Profile(data, z, delta_chi2=delta_chi2, cap=cap)
+    if per_decade < PER_DECADE:
+        return p
+    # A few sharp poles at high signal fall between the grid points. Add candidates around
+    # whatever the fit uses, so that a pole can sit where it is.
+    for _ in range(2):
+        used = np.flatnonzero(p.x[:p.k] > 0)
+        near = [np.geomspace(p.z[max(i-1, 0)], p.z[min(i+1, p.k-1)], 13)[1:-1] for i in used]
+        if not near:
+            break
+        extra = np.concatenate(near)
+        z = np.unique(np.concatenate([p.z, extra]))
+        z = z[np.r_[True, np.diff(np.log(z)) > 1e-7]]
+        p = Profile(data, z, delta_chi2=delta_chi2, cap=cap)
+    return p
 
 
 def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, tolerance=0.1, cap=None, bounded=True,
@@ -516,14 +529,17 @@ def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, 
         if not free and data.dc is not None:
             re = re+np.asarray(data.dc)
         size = np.hypot(re[:, 1], im[:, 1])
-        # Spectral data measure the real part; pulse data only infer it.
+        # Spectral data measure the real part; pulse data only infer it. Outside the window
+        # of the data nothing is identified, whatever the interval says.
         direct = bounded or "fd" in data.domains
-        out["real"] = _curve(w, re, size, tolerance, known and direct)
-        out["imag"] = _curve(w, im, size, tolerance)
+        inside = (w >= data.window[0]*(1-1e-9)) & (w <= data.window[1]*(1+1e-9))
+        out["real"] = _curve(w, re, size, tolerance, inside & bool(known and direct))
+        out["imag"] = _curve(w, im, size, tolerance, inside)
     if t_s is not None:
         t = axis(t_s, "t")
         rows = np.array([p.functional(td_kernel(np.array([q]), p.z)[0]) for q in t])
-        out["decay"] = _curve(t, rows, np.abs(rows[:, 1]), tolerance)
+        inside = (t >= 1/data.window[1]*(1-1e-9)) & (t <= 1/data.window[0]*(1+1e-9))
+        out["decay"] = _curve(t, rows, np.abs(rows[:, 1]), tolerance, inside)
     return out
 
 
@@ -602,6 +618,12 @@ class Assessment:
         return self.ranges.excluded_slow_below is not None
 
     @property
+    def open_dc(self):
+        """The DC limit is the reason why the real part is not identified."""
+        return bool(self.bounds is not None and not self.bounds.nonmagnetic
+                    and self.status.get("absolute_real", IDENTIFIED) != IDENTIFIED)
+
+    @property
     def identified(self):
         return self.status.get("absolute") == IDENTIFIED and self.status.get("step_decay") == IDENTIFIED
 
@@ -648,7 +670,9 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
     low = min(floor, main.window[1]/2)
     reasons, curves = [], {}
     if refuted:
-        reasons.append("the data contradict the stated object; its bound is not used")
+        why = tests["prior"].get("reason")
+        reasons.append("the data contradict the stated object; its bound is not used" if why is None else
+                       f"the stated object cannot be tested on these data ({why}); its bound is not used")
     mixed = False
     if parts is not None:
         tests["consistency"] = consistency_test(parts, low_rate=floor, cap=cap)
@@ -710,19 +734,27 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
     if status.get("absolute") not in (None, IDENTIFIED):
         if main.dc is None and not main.offset.shape[1]:
             reasons.append("the DC limit is unknown")
-        elif main.dc is not None and main.dc[2] > main.dc[0]:
+        elif main.dc is not None and main.dc[2] > main.dc[0] and not (b is not None and b.nonmagnetic):
             reasons.append(f"the object may be magnetic: the DC limit lies anywhere between {main.dc[0]:.3g} and "
                            f"{main.dc[2]:.3g} m^3")
         reasons.append("pulse-only data are insufficient for the absolute spectrum over the whole band" if pulse_only
                        else "the absolute spectrum is not identified over the whole band")
+        if bounded and slow is None:
+            reasons.append(f"relaxations faster than {fast[0]:.4g} rad/s leave little trace; only the amplitude bound limits them")
     if status.get("step_decay") not in (None, IDENTIFIED):
         reasons.append("the step-off decay is not identified at every time")
     weak = [k for k, v in principal.items() if v.get("absolute_real", IDENTIFIED) != IDENTIFIED
             or v.get("imaginary", IDENTIFIED) != IDENTIFIED]
     if weak and len(principal) > 1:
         reasons.append("not identified on their own: "+", ".join(sorted(weak)))
-    return Assessment(r, b, status, bands, principal, tuple(reasons), b.assumptions if bounded else (), missing,
+    return Assessment(r, b, status, bands, principal, tuple(reasons), _assumed(b if bounded else None, main), missing,
                       tuple(float(v) for v in main.window), main.domains, tests, curves, ratios)
+
+
+def _assumed(bounds, data):
+    if bounds is not None:
+        return tuple(bounds.assumptions)
+    return (f"relaxations faster than {10*data.window[1]:.3g} rad/s act like ones at that rate",)
 
 
 def term_flags(zeta, ranges):
@@ -788,6 +820,8 @@ def recommend(assessment, limits=Limits(), *, coil_tau_s=None):
     lo, hi = a.window
     target = b.lower if a.bounded else (r.observable[0] if r.observable else lo)/10
     slow_side = r.unobservable_slow is not None or not a.bounded or target < lo
+    # M(0) is open: no pulse and no averaging can settle it, a spectrum can.
+    open_dc = a.open_dc and "fd" not in a.domains
     if a.bounded and b.lower > hi:
         # Everything this object does happens before the first gate or above the band.
         gate, f = .3/b.lower, b.lower/(2*np.pi)
@@ -797,6 +831,13 @@ def recommend(assessment, limits=Limits(), *, coil_tau_s=None):
             settings={"frequencies_hz": [float(q) for q in np.geomspace(.2*f, 3*f, 6)]},
             blocked=[f"needs {3*f:.3g} Hz, above {limits.f_max_hz:.3g} Hz"] if 3*f > limits.f_max_hz else [])
         slow_side = False
+    if open_dc and not slow_side:
+        f = np.geomspace(max(limits.f_min_hz, .3*min(target, lo)/(2*np.pi)), min(limits.f_max_hz, 2*hi/(2*np.pi)), 8)
+        for kind in ("low_frequency_stepped_sine", "low_frequency_multisine"):
+            add(kind, "the object may be magnetic: a pulse holds no DC information, a spectrum measures the real part "
+                "directly", target=target, settings={"frequencies_hz": [float(q) for q in f]}, partially_useful=False,
+                feasible_frequencies_hz=[float(q) for q in f])
+        add("object_prior", "or show that the object is nonmagnetic, e.g. with a magnet, and state it", target=None)
     likely = None if b is None else (b.fem.get("envelope_rad_s") or [None])[0]
     if slow_side:
         top = max(r.observable[0] if r.observable else lo, target*3)
@@ -826,9 +867,17 @@ def recommend(assessment, limits=Limits(), *, coil_tau_s=None):
                           ("low_frequency_multisine", "measures the real part directly, all tones in one record")):
             add(kind, why, target=target, settings={"frequencies_hz": [float(q) for q in f]}, blocked=blocked,
                 partially_useful=bool(blocked and len(useful) >= 2), feasible_frequencies_hz=useful)
-    if not complete and a.bounded and b.lower <= hi and not slow_side:
+    if not complete and a.bounded and b.lower <= hi and not slow_side and not open_dc:
+        # Nothing is missing on the slow side: noise, or the fast end.
         add("more_signal", "the present data are too noisy for the stated tolerance: average longer, add poses or raise the "
             "drive inside its limit")
+        gate, f = .3/hi, hi/(2*np.pi)
+        add("earlier_gates", "fast relaxations leave little trace; only the amplitude bound limits them", target=hi,
+            settings={"first_gate_s": float(gate)},
+            blocked=[f"needs {gate:.3g} s, below {limits.first_gate_s:.3g} s"] if gate < limits.first_gate_s else [])
+        add("higher_frequency", "fast relaxations leave little trace; only the amplitude bound limits them", target=hi,
+            settings={"frequencies_hz": [float(q) for q in np.geomspace(f, 10*f, 6)]},
+            blocked=[f"needs {10*f:.3g} Hz, above {limits.f_max_hz:.3g} Hz"] if 10*f > limits.f_max_hz else [])
     for q in out:
         q["fem_likely_slowest_rad_s"] = likely
     return sorted(out, key=lambda q: (not q["feasible"], not q.get("partially_useful", False)))

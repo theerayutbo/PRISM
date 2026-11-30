@@ -97,6 +97,7 @@ class UnifiedSession:
             self.reference_label = (f"FEM reference: {self.obj.source}" if self.reference.method == "FEM-MPT"
                                     else f"Reference: {self.obj.source} (not an FEM run)")
         self._result = self._validation = self._panel = None
+        self._assessed = False
         self._last = None
         self._warnings = {m: [] for m in EXCITED}
         self._gate_state = None
@@ -136,9 +137,21 @@ class UnifiedSession:
         self._last = (method, ex, bench, scan[0])
         self._reconstruct(method, ex, bench)
         self._decide(method)
+        if self.decision["action"] != "MEASURE" or len(self.log) >= self.max_poses:
+            self._final()
         return True
 
-    def _reconstruct(self, method, ex, bench):
+    def _final(self):
+        """The last view must not show an assessment of fewer poses."""
+        if self._last is not None and not self._assessed and len(self.scans[self._last[0]]) >= 7:
+            before = dict(self.decision)
+            self._reconstruct(*self._last[:3], final=True)
+            if before["action"] == "MEASURE":
+                self._decide(self._last[0])
+            else:
+                self.decision = before
+
+    def _reconstruct(self, method, ex, bench, *, final=False):
         scan = self.scans[method]
         cal = None
         if method != "TD-MPT":
@@ -166,7 +179,8 @@ class UnifiedSession:
             state = self.gates[method].evaluate_spectrum(spec, INVERSE, POSITION, warnings=warnings, untested=untested)
         # The assessment is slow, so it runs now and then, and always before a verdict.
         failed = {k for k, c in state["criteria"].items() if not c["pass"]}
-        assess = failed <= {"identifiability"} or len(scan) % 6 == 0
+        assess = final or failed <= {"identifiability"} or len(scan) % 6 == 0
+        self._assessed = assess
         self._result, self._validation = tensor(assess), None
         if self._result is not None and assess:
             self._validation = validate_relaxation(self._result)
@@ -284,7 +298,8 @@ class UnifiedSession:
         out = {"result": {"method": r.method, "condition": r.quality["condition"],
                           "relaxation": r.quality.get("relaxation"), "absolute_identified": r.quality.get("absolute_identified"),
                           "assumption": r.quality.get("assumption")},
-               "identifiability": self._panel}
+               "identifiability": None if self._panel is None else dict(
+                   self._panel, stale=self._panel["poses"] != len(self.scans[self._last[0]]))}
         f = np.geomspace(max(r.band[0], 2*np.pi*400), r.band[1], 40)/(2*np.pi)
         d = r.eigen()["frame"]
 

@@ -324,8 +324,8 @@ def test_magnetic_object_with_an_assumed_dc_limit_is_not_identified_by_a_pulse()
 
 def test_assumed_dc_limit_must_agree_with_the_stated_object_and_with_the_spectrum():
     from prism.physics_validator import validate_relaxation
-    for bad in (np.eye(3)*1e-4, np.eye(3)*1e-9):
-        with pytest.raises(ValueError, match="nonmagnetic"):
+    for bad in (np.eye(3)*1e-4, np.eye(3)*-1e-6):
+        with pytest.raises(ValueError, match="impossible"):
             run("TD-MPT", obj=SLOW, object_prior=sphere_prior(.014, 5.8e7), dc_limit=bad)
     from prism.relaxation_bounds import Quantity
     mag = replace(sphere_prior(.007, 1e7), relative_permeability=Quantity(2., 4., "grade", "assumed", 1.))
@@ -353,6 +353,40 @@ def test_stripped_or_borrowed_records_lose_their_verdict(results):
     slow = json.loads(dumps(run("TD-MPT", obj=SLOW)))
     slow["quality"] = json.loads(dumps(results["TD-MPT"]))["quality"]
     assert MPTResult.from_json(slow).quality["absolute_identified"] is False
+
+
+def test_relabelled_records_lose_their_verdict_too(results):
+    from prism.physics_validator import validate_relaxation
+    for source in (results["TD-MPT"], results["MS-MPT"]):
+        data = json.loads(dumps(source))
+        data["method"] = "REF-MPT"
+        data["provenance"]["synthetic"] = True
+        back = MPTResult.from_json(data)
+        assert back.quality["identifiability"] is None and back.quality["absolute_identified"] is False
+        assert not validate_relaxation(back)["passed"]
+        if source.domain == "td":
+            assert not to_td(back, np.array([2e-5, 4e-5]))[1].any()
+            with pytest.raises(ValueError, match="not identifiable"):
+                to_fd(back, np.array([5e3]))
+
+
+def test_stated_nonmagnetic_is_an_assumption_that_a_pulse_cannot_test(results):
+    """Documents the sensitivity: the statement is flagged, the error is not found."""
+    from prism.physics_validator import validate_relaxation
+    assert "PERMEABILITY_NOT_TESTED" in validate_relaxation(results["TD-MPT"])["flags"]
+    f = np.geomspace(3e3, 1.4e4, 4)
+    obj = magnetic(.0075, 2e7, 1.1)
+    r = run("TD-MPT", obj=obj, object_prior=sphere_prior(.0075, 2.2e7))
+    if r.quality["absolute_identified"]:
+        m, ok = to_fd(r, f)
+        e = np.linalg.norm(m-obj(2*np.pi*f), axis=(1, 2))/np.linalg.norm(obj(2*np.pi*f), axis=(1, 2))
+        assert np.max(e[ok]) < .25
+    from prism.relaxation_bounds import WEAKLY_MAGNETIC
+    honest = replace(sphere_prior(.0075, 2.2e7), relative_permeability=WEAKLY_MAGNETIC)
+    w = run("TD-MPT", obj=obj, object_prior=honest)
+    for k in ("xx", "yy", "zz"):
+        c = to_fd_interval(w, f)[k]["real"]
+        assert np.all((c.low <= obj(2*np.pi*f)[:, 0, 0].real) & (obj(2*np.pi*f)[:, 0, 0].real <= c.high))
 
 
 def test_step_decay_is_masked_where_nobody_has_seen_the_slow_part(results):

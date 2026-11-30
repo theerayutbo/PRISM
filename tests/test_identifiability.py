@@ -66,8 +66,8 @@ def test_residuals_above_noise_widen_and_never_narrow():
     bent = replace(d, b=d.b+np.random.default_rng(0).normal(size=len(d.b))*8)
     p, q = (fit_profile(x, low_rate=b.lower, cap=b.amplitude_max_m3) for x in (d, bent))
     assert p.birge < 4 and q.birge > 10
-    w = spectrum_weights(p.z, 2e4)[0]
-    assert np.diff(q.functional(w)[::2]) > 3*np.diff(p.functional(w)[::2])
+    wp, wq = (spectrum_weights(v.z, 2e4)[0] for v in (p, q))
+    assert np.diff(q.functional(wq)[::2]) > 3*np.diff(p.functional(wp)[::2])
     quiet = replace(d, b=p.a[:, :p.k]@p.x[:p.k])
     assert Profile(quiet, p.z, cap=b.amplitude_max_m3).birge == 1.0
 
@@ -215,7 +215,7 @@ def test_data_sets_of_two_objects_identify_nothing():
     assert any(r["kind"] == "repeat_on_one_object" for r in recommend(bad))
 
 
-@pytest.mark.parametrize("sigma", [1e-3, 1e-4])
+@pytest.mark.parametrize("sigma", [1e-3, 1e-4, 1e-5])
 def test_single_pole_objects_are_covered_too(sigma):
     """Few-pole spectra fall between coarse grid points; spheres would not show that."""
     z0, c0 = 8.1e3, 2*np.pi*.0095**3
@@ -246,6 +246,56 @@ def test_weak_axis_is_reported_on_its_own():
     assert any("p3" in r for r in x.reasons)
 
 
+def test_rates_beyond_the_receiver_stay_in_the_interval():
+    """Relaxations that leave no trace in the gates are limited by the cap, not by nothing."""
+    pole = 2*np.pi*1e5
+
+    def w(z):
+        return np.where(z < .5*pole, weight(z), 0.0)
+    slow_z, slow_c, _ = sphere_relaxations(.008, 4e6, 1., 200)
+    zz, cc = np.r_[slow_z, 1.0001e6], np.r_[slow_c, 8e-6]
+    zz, cc = zz[np.argsort(zz)], cc[np.argsort(zz)]
+    t = np.geomspace(2e-5, 5e-4, 16)
+    y = (cc*w(zz)*zz*np.exp(-np.minimum(t[:, None]*zz, 700))).sum(1)
+    b = rate_bounds(sphere_prior(.012, 4e6))
+    om = np.geomspace(5e3, 4.5e4, 4)
+    ref = -(cc*(1j*om[:, None]/zz)/(1+1j*om[:, None]/zz)).sum(1)
+    d = decay_block(t, y+1e-3*np.random.default_rng(0).normal(size=16), np.full(16, 1e-3), weight=w, dc_limit=0.)
+    q = quantity_intervals(d, low_rate=b.lower, omega=om, cap=b.amplitude_max_m3)
+    for n, v in (("real", ref.real), ("imag", ref.imag)):
+        assert np.all((q[n].low <= v) & (v <= q[n].high)), n
+    # An LP-like check: the cap alone leaves this much room in Im at the top of the band.
+    room = (b.amplitude_max_m3-cc.sum())*.02
+    assert q["imag"].half_width[-1] > room
+
+
+def test_nothing_is_identified_outside_the_measured_window():
+    f = np.geomspace(2e3, 9e4, 10)
+    d = spectrum(.007, 3e7, f)
+    w = 2*np.pi*np.array([500., 2e4, 3e5, 1e6])
+    x = assess(d, omega=w, t_s=np.array([1e-8, 1e-5, 1e-2]))
+    c = x.curves["mean"]
+    for n in ("real", "imag"):
+        assert [v == UNIDENTIFIED for v in c[n].status] == [True, False, True, True]
+    assert c["decay"].status[0] == c["decay"].status[2] == UNIDENTIFIED
+    assert any("faster than" in a for a in x.assumptions)
+
+
+def test_open_dc_limit_asks_for_a_spectrum_not_for_averaging():
+    from prism.relaxation_bounds import Quantity
+    p = replace(sphere_prior(.007, 3e7), relative_permeability=Quantity(1., 1.5, "grade", "assumed", 1.))
+    b = rate_bounds(p)
+    x = assess(replace(sphere(.007, 3e7), dc=(0., 0., b.dc_max_m3)), bounds=b, omega=W, t_s=T[[2, 6]])
+    kinds = {r["kind"] for r in recommend(x)}
+    assert {"low_frequency_stepped_sine", "low_frequency_multisine", "object_prior"} <= kinds and "more_signal" not in kinds
+
+
+def test_untestable_prior_is_not_called_contradicted_by_data():
+    x = assess(sphere(.007, 3e7), bounds=rate_bounds(sphere_prior(.007, 3e7)), omega=W,
+               test_prior={"contradicted": True, "reason": "no signal", "delta_chi2": {}, "dc": {}})
+    assert any("cannot be tested" in r for r in x.reasons) and not any("contradict" in r for r in x.reasons)
+
+
 def test_prior_identifies_a_small_object_and_shrinks_the_slow_range():
     none = assess(sphere(.007, 3e7), omega=W)
     x = assess(sphere(.007, 3e7), prior=sphere_prior(.007, 3e7), omega=W, t_s=T[[2, 6]])
@@ -261,7 +311,7 @@ def test_prior_identifies_a_small_object_and_shrinks_the_slow_range():
 def test_a_prior_that_the_data_refute_is_dropped(scale):
     x = assess(sphere(.009, 5.8e7), prior=sphere_prior(.009*scale, 5.8e7), omega=W)
     assert x.tests["prior"]["contradicted"] and x.status["absolute_real"] == UNIDENTIFIED
-    assert x.ranges.excluded_slow_below is None and x.assumptions == ()
+    assert x.ranges.excluded_slow_below is None and not any("sphere" in q for q in x.assumptions)
     rec = recommend(x)
     assert next(r for r in rec if r["kind"] == "object_prior")["why"].startswith("re-check")
 

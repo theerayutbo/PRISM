@@ -121,6 +121,7 @@ RELAXATION_FLAGS = {
     "UNOBSERVABLE_SLOW_RANGE": "physically possible relaxations would not have been seen",
     "DATA_SETS_CONTRADICT": "jointly assessed data sets cannot come from one object",
     "RELAXATION_MODEL_MISFIT": "the relaxation model does not describe the data",
+    "PERMEABILITY_NOT_TESTED": "a pulse cannot test that the object is nonmagnetic; mu_r 1.1 costs about 10 percent, 1.3 about 25",
     "DC_LIMIT_ASSUMED": "the DC limit is an assumption that the stated object does not imply",
     "DC_LIMIT_CONTRADICTED": "the spectrum does not allow the assumed DC limit",
     "PART_OF_BAND_IDENTIFIED": "the absolute spectrum is identified in part of the band only",
@@ -183,7 +184,9 @@ def validate_relaxation(result,*,amplitude_margin=0.05,significant=0.02):
         flags.append("DATA_SETS_CONTRADICT")
     if (result.quality.get("relaxation") or {"ok":True}).get("ok") is not True:
         flags.append("RELAXATION_MODEL_MISFIT")
-    nonmagnetic=b is not None and b["dc_max_m3"]==0
+    nonmagnetic=b is not None and b["dc_max_m3"]<=.02*b["amplitude_max_m3"]
+    if result.domain=="td" and nonmagnetic:
+        flags.append("PERMEABILITY_NOT_TESTED")
     if result.dc_limit is not None and not nonmagnetic:
         flags.append("DC_LIMIT_ASSUMED")
     if result.domain=="fd" and result.dc_limit is not None and not _dc_fits(result):

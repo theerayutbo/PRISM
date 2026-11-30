@@ -445,18 +445,18 @@ def _test_prior(raw, bound):
         blocks = raw.blocks(raw.frame(), bound)
         return prior_test({k: blocks[k] for k in PRINCIPAL}, bound)
     except ValueError as exc:
-        return {"contradicted": True, "reason": str(exc)}
+        # What cannot be tested may not shape a fit either.
+        return {"contradicted": True, "reason": str(exc), "delta_chi2": {}, "dc": {}}
 
 
 def _dc_allowed(dc, bound):
     """DC limit consistent with the stated object, or an error."""
-    if bound.nonmagnetic:
-        if dc is not None and np.max(np.abs(dc)) > 0:
-            raise ValueError("dc_limit contradicts a nonmagnetic object_prior")
-        return np.zeros((3, 3))
-    if dc is not None:
-        w = np.linalg.eigvalsh(dc)
-        if w[0] < -1e-9*bound.dc_max_m3 or w[-1] > bound.dc_max_m3*(1+1e-9):
+    if dc is None:
+        return np.zeros((3, 3)) if bound.nonmagnetic else None
+    w = np.linalg.eigvalsh(dc)
+    if np.max(np.abs(w)) > 0:
+        slack = 1e-9*max(bound.dc_max_m3, 1e-30)
+        if w[0] < -slack or w[-1] > bound.dc_max_m3+slack:
             raise ValueError(f"dc_limit is impossible for the stated object (0 to {bound.dc_max_m3:.3g} m^3 per axis)")
     return dc
 
@@ -602,15 +602,13 @@ def axis_status(result):
 def _reassess(result, quality):
     """Assessment of a loaded record. Nothing in the file is trusted for this."""
     q = dict(result.quality)
-    if result.method not in METHODS[:4]:
-        return result
     q["identifiability_stated_in_file"] = quality.get("identifiability")
     for k in ("identifiability", "absolute_band_rad_s", "step_band_s"):
         q[k] = None
     q.update(absolute_identified=False, step_response_identifiable=False,
              assumption="not assessed: the raw data are not part of a saved record")
     out = replace(result, quality=q)
-    if result.domain == "td" or result.component_std is None or not np.all(result.component_std > 0):
+    if result.method not in METHODS[:4] or result.domain == "td" or result.component_std is None or not np.all(result.component_std > 0):
         return out
     # No prior is taken from the file, so only what the spectrum itself shows remains.
     return _assessed(out, RawData("fd", out.axis, out.tensors, out.component_std), None, Limits())
@@ -920,7 +918,8 @@ def imaginary_from_decay(result, frequency_hz):
 def _step_mask(result, t):
     """Times at which the step-off decay is identified. References are exact by definition."""
     if result.method not in METHODS[:4]:
-        return np.ones(len(t), bool)
+        # A reference is exact by definition, but a file that says so is only a file.
+        return np.full(len(t), not (result.domain == "td" and result.provenance.get("loaded_from_file", False)))
     band = result.quality.get("step_band_s")
     if band is None:
         return np.zeros(len(t), bool)

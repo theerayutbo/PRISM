@@ -8,15 +8,16 @@ import pytest
 
 from prism.analytic import sphere_relaxations
 from prism.fem_reference import upstream_validation_sweeps
-from prism.relaxation_bounds import (NONMAGNETIC, UNIVERSAL_CONDUCTIVITY, ObjectPrior, Quantity, bounds_with_fem, checked_bounds,
+from prism.relaxation_bounds import (NONMAGNETIC, UNIVERSAL_CONDUCTIVITY, WEAKLY_MAGNETIC, ObjectPrior, Quantity, bounds_with_fem, checked_bounds,
                                      fem_constraints, fem_mesh_path, mesh_outer_radius, rate_bounds, slowest_significant,
                                      sphere_slowest)
 from .fem_data import ROOT, requires_fem
 
 MU0 = 4e-7*np.pi
+EXACT = Quantity(1., 1., "exactly nonmagnetic", "assumed", 1.0)
 
 
-def prior(a=.007, s=3e7, mu=NONMAGNETIC, **kw):
+def prior(a=.007, s=3e7, mu=EXACT, **kw):
     return ObjectPrior(Quantity.around(a, .02, "calliper"), mu, None if s is None else Quantity.around(s, .03, "meter"), **kw)
 
 
@@ -77,6 +78,9 @@ def test_percentiles_describe_the_bound_and_the_weakest_input_is_named():
 def test_bound_states_its_confidence_and_dc_range():
     b = rate_bounds(prior())
     assert np.isclose(b.confidence, 1-.05/2-.05/2) and b.dc_max_m3 == 0 and b.nonmagnetic
+    std = rate_bounds(prior(mu=NONMAGNETIC))
+    assert 0 < std.dc_max_m3 < .004*std.amplitude_max_m3 and std.nonmagnetic and std.confidence < b.confidence
+    assert not rate_bounds(prior(mu=WEAKLY_MAGNETIC)).nonmagnetic
     m = rate_bounds(prior(mu=Quantity(1, 3, "x", "assumed", 1.)))
     a = m.prior.outer_radius_m.high
     assert np.isclose(m.dc_max_m3, 4*np.pi*a**3*2/5) and not m.nonmagnetic
@@ -93,7 +97,8 @@ def test_bound_states_its_confidence_and_dc_range():
 def test_bounds_cannot_be_handed_over_without_their_prior():
     b = rate_bounds(prior())
     assert checked_bounds(b) is b and checked_bounds(None) is None and checked_bounds(prior()).lower == b.lower
-    for bad in (replace(b, prior=None), replace(b, lower_hard=b.lower_hard*3), replace(b, assumptions=()), 3000.):
+    for bad in (replace(b, prior=None), replace(b, lower_hard=b.lower_hard*3), replace(b, assumptions=()), 3000.,
+                replace(b, confidence=1.0), replace(b, sources=()), replace(b, upper_hard=1e9), replace(b, weakest_input="")):
         with pytest.raises(ValueError):
             checked_bounds(bad)
 

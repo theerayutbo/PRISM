@@ -290,6 +290,21 @@ def test_spectral_session_is_not_green_when_the_physics_check_blocks():
     assert not st["sufficiency"]["sufficient"]
 
 
+def test_last_view_is_assessed_and_stale_panels_say_so():
+    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), max_poses=9)
+    seen = []
+    while s.step():
+        st = s.snapshot()
+        p = st["panels"].get("identifiability")
+        seen.append((len(s.log), None if p is None else (p["poses"], p["stale"])))
+        if st["panels"].get("dsrf") and (p is None or p["stale"]):
+            assert st["panels"]["dsrf"]["status"] is None and not st["sufficiency"]["criteria"]["identifiability"]["pass"]
+    last = s.snapshot()
+    assert last["terminal"] and last["panels"]["identifiability"]["stale"] is False
+    assert last["panels"]["identifiability"]["poses"] == 9
+    assert (8, (8, False)) not in seen
+
+
 def test_green_needs_the_whole_reporting_band():
     s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), report_band_hz=(100., 9e4))
     while s.step():

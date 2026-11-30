@@ -137,7 +137,9 @@ class ObjectPrior:
                    q(d.get("inner_radius_m")), d.get("shape", "unknown"), tuple(d.get("notes", ())))
 
 
-NONMAGNETIC = Quantity(1.0, 1.0, "object stated nonmagnetic", "assumed", 1.0)
+# Copper, aluminium, brass, titanium. Not cold-worked stainless steel: use WEAKLY_MAGNETIC.
+NONMAGNETIC = Quantity(1.0, 1.005, "object stated nonmagnetic", "assumed", 0.95)
+WEAKLY_MAGNETIC = Quantity(1.0, 1.2, "austenitic steel or unknown alloy", "assumed", 0.95)
 
 
 def sphere_slowest(radius_m, conductivity_s_m, mu_r=1.0):
@@ -173,7 +175,8 @@ class RateBounds:
 
     @property
     def nonmagnetic(self):
-        return self.dc_max_m3 == 0
+        """The stated permeability leaves at most 2 percent of the amplitude to M(0)."""
+        return self.dc_max_m3 <= .02*self.amplitude_max_m3
 
     def plausible_slowest(self):
         """Where the slowest mode may lie, with the basis of each end named."""
@@ -246,9 +249,8 @@ def checked_bounds(prior):
         return rate_bounds(prior)
     if not isinstance(prior, RateBounds) or not isinstance(prior.prior, ObjectPrior):
         raise ValueError("object_prior must be an ObjectPrior, or RateBounds made from one")
-    again = rate_bounds(prior.prior)
-    if not (np.isclose(prior.lower_hard, again.lower_hard) and np.isclose(prior.amplitude_max_m3, again.amplitude_max_m3)
-            and np.isclose(prior.dc_max_m3, again.dc_max_m3) and prior.assumptions == again.assumptions):
+    from dataclasses import replace
+    if replace(prior, fem={}) != rate_bounds(prior.prior):
         raise ValueError("these bounds do not follow from their own prior")
     return prior
 
