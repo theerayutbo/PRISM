@@ -233,8 +233,11 @@ def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0):
     out["conversion_refused"] = refused
     if r.domain == "td":
         from .unified import imaginary_from_decay
-        im, _, ok = imaginary_from_decay(r, FD_EVAL)
         ref = obj(2*np.pi*FD_EVAL)
+        try:
+            im, _, ok = imaginary_from_decay(r, FD_EVAL)
+        except ValueError:
+            ok = np.zeros(1, bool)
         if ok.all():
             out["fd_imag_error"] = float(np.median(np.linalg.norm(im-ref.imag, axis=(1, 2))
                                                    / np.linalg.norm(ref, axis=(1, 2))))

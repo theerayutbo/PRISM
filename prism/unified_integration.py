@@ -36,7 +36,9 @@ def excitation(method):
     if method == "MS-MPT":
         return Excitation(method, design(np.geomspace(2e3, 9e4, 8), sample_rate_hz=FS, samples=16384, seed=1)), 4
     return Excitation(method, {"current": "measured", "half_samples": 2048, "gates": (8e-6, 5e-4, 14), "holdoff_s": 3e-6,
-                               "rx_pole_hz": 4e5, "width_s": 2e-4, "drive_v": 1.5, "sample_rate_hz": 125e6/64}), 24
+                               "rx_pole_hz": 4e5, "width_s": 2e-4, "drive_v": 1.5, "sample_rate_hz": 125e6/64,
+                               # Known for the synthetic specimen; an operator would state it from a size limit.
+                               "slowest_rate_rad_s": 3000.0}), 24
 
 
 BACKGROUND_TOLERANCE = (.01, 2.0)      # metres, degrees
@@ -191,7 +193,10 @@ def reconstruct(method, ex, scan, distances, rejected):
                 background_tolerance=BACKGROUND_TOLERANCE)
     f = np.geomspace(3e3, 1.5e4, 10)
     from .unified import MPTResult, to_fd
-    m, ok = to_fd(r, f)
+    try:
+        m, ok = to_fd(r, f)
+    except ValueError as exc:
+        return dict(out, status="CONVERSION_REFUSED", reason=str(exc))
     if not ok.all():
         return dict(out, status="OUTSIDE_SUPPORTED_BAND")
     c = compare(MPTResult(r.method, "fd", f, m, None, "table"), from_truth(mock_object(), f), domain="fd")
