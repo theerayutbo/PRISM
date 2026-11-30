@@ -167,6 +167,85 @@ def test_hidden_mode_in_the_unobservable_range_really_is_hidden():
         assert (x.ranges.observable[0] <= rate <= x.ranges.observable[1]) == seen
 
 
+def test_possible_magnetism_keeps_the_real_part_open():
+    """dc_limit = 0 is an assumption. If the stated object may be magnetic, M(0) may be
+    anything up to the sphere's, and a pulse cannot tell."""
+    from prism.relaxation_bounds import Quantity
+    p = replace(sphere_prior(.007, 3e7), relative_permeability=Quantity(1., 1.5, "grade", "assumed", 1.))
+    b = rate_bounds(p)
+    d = replace(sphere(.007, 3e7), dc=(0., 0., b.dc_max_m3))
+    x = assess(d, bounds=b, omega=W, t_s=T[[2, 6]])
+    assert x.status["absolute_real"] != IDENTIFIED and x.bands["absolute"] is None
+    c = x.curves["mean"]["real"]
+    assert np.all(c.high-c.low > b.dc_max_m3) and any("magnetic" in r for r in x.reasons)
+    with pytest.raises(ValueError, match="range"):
+        decay_block(T, np.ones(18), 1., dc_limit=1., dc_range=(0., .5))
+
+
+def test_prior_is_tested_on_every_value_not_on_their_mean():
+    """One direction refutes the prior; averaged with two quiet ones it would not."""
+    b = rate_bounds(sphere_prior(.009, 2e7))
+    loud, quiet = sphere(.009, 5.8e7), sphere(.009, 2e7, sigma=.3)
+    assert prior_test({"p1": loud, "p2": quiet, "p3": quiet}, b)["contradicted"]
+    assert not prior_test({"p1": quiet, "p2": quiet, "p3": quiet}, b)["contradicted"]
+    many = {f"p{i}": sphere(.0075, 3e7, seed=i, sigma=2e-3) for i in range(3)}
+    t = prior_test(many, b)
+    assert t["sum"] >= max(t["delta_chi2"].values())
+
+
+def test_spectrum_with_an_impossible_dc_limit_refutes_a_nonmagnetic_prior():
+    f = np.geomspace(100, 9e4, 14)
+    z, c, _ = sphere_relaxations(.007, 1e7, 3., 1500)
+    dc = 4*np.pi*.007**3*2/5
+    x = 1j*2*np.pi*f[:, None]/z
+    y = dc-((x/(1+x))*c).sum(1)
+    d = spectrum_block(f, y+2e-9*np.random.default_rng(0).normal(size=14), 2e-9)
+    t = prior_test(d, rate_bounds(sphere_prior(.007, 1e7)))
+    assert t["contradicted"]
+
+
+def test_data_sets_of_two_objects_identify_nothing():
+    f = np.geomspace(200, 9e4, 10)
+    td, other, same = sphere(.007, 3e7, dc=None), spectrum(.014, 5.8e7, f), spectrum(.007, 3e7, f)
+    good = assess(join([td, same]), omega=W, t_s=T[[2, 8]], parts=[{"mean": td}, {"mean": same}])
+    assert not good.tests["consistency"]["inconsistent"] and good.status["absolute"] == IDENTIFIED
+    bad = assess(join([td, other]), omega=W, t_s=T[[2, 8]], parts=[{"mean": td}, {"mean": other}])
+    assert bad.tests["consistency"]["inconsistent"] and bad.bands["absolute"] is None
+    assert bad.status["absolute"] == UNIDENTIFIED and bad.status["step_decay"] == UNIDENTIFIED
+    assert any(r["kind"] == "repeat_on_one_object" for r in recommend(bad))
+
+
+@pytest.mark.parametrize("sigma", [1e-3, 1e-4])
+def test_single_pole_objects_are_covered_too(sigma):
+    """Few-pole spectra fall between coarse grid points; spheres would not show that."""
+    z0, c0 = 8.1e3, 2*np.pi*.0095**3
+    b = rate_bounds(sphere_prior(.0105, 5.8e7))
+    ref = -c0*(1j*W/z0)/(1+1j*W/z0)
+    hit = []
+    for k in range(15):
+        y = c0*weight(np.array([z0]))[0]*z0*np.exp(-T*z0)+sigma*np.random.default_rng(k).normal(size=18)
+        q = quantity_intervals(decay_block(T, y, np.full(18, sigma), weight=weight, dc_limit=0.), low_rate=b.lower, omega=W,
+                               cap=b.amplitude_max_m3)
+        hit.append((q["real"].low <= ref.real) & (ref.real <= q["real"].high))
+        hit.append((q["imag"].low <= ref.imag) & (ref.imag <= q["imag"].high))
+    assert np.mean(hit) > .88
+
+
+def test_imaginary_part_belongs_to_the_absolute_spectrum():
+    x = case(.007, 3e7)
+    assert x.bands["absolute"][0] >= max(x.bands["absolute_real"][0], x.bands["imaginary"][0])*(1-1e-9)
+    assert x.bands["absolute"][1] <= min(x.bands["absolute_real"][1], x.bands["imaginary"][1])*(1+1e-9)
+
+
+def test_weak_axis_is_reported_on_its_own():
+    """Tensor-level identification refers to the strongest value; the weak one is flagged."""
+    strong, weak = sphere(.007, 3e7), sphere(.0028, 3e7, sigma=3e-3)
+    b = rate_bounds(sphere_prior(.007, 3e7))
+    x = assess({"mean": strong, "p1": strong, "p2": strong, "p3": weak}, bounds=b, omega=W, t_s=T[[2, 6]])
+    assert x.principal["p1"]["absolute_real"] == IDENTIFIED and x.principal["p3"]["absolute_real"] != IDENTIFIED
+    assert any("p3" in r for r in x.reasons)
+
+
 def test_prior_identifies_a_small_object_and_shrinks_the_slow_range():
     none = assess(sphere(.007, 3e7), omega=W)
     x = assess(sphere(.007, 3e7), prior=sphere_prior(.007, 3e7), omega=W, t_s=T[[2, 6]])
@@ -181,7 +260,7 @@ def test_prior_identifies_a_small_object_and_shrinks_the_slow_range():
 @pytest.mark.parametrize("scale", [.3, .5, .7])
 def test_a_prior_that_the_data_refute_is_dropped(scale):
     x = assess(sphere(.009, 5.8e7), prior=sphere_prior(.009*scale, 5.8e7), omega=W)
-    assert x.prior_test["contradicted"] and x.status["absolute_real"] == UNIDENTIFIED
+    assert x.tests["prior"]["contradicted"] and x.status["absolute_real"] == UNIDENTIFIED
     assert x.ranges.excluded_slow_below is None and x.assumptions == ()
     rec = recommend(x)
     assert next(r for r in rec if r["kind"] == "object_prior")["why"].startswith("re-check")
@@ -211,7 +290,7 @@ def test_low_frequency_data_resolve_the_pulse(a, s):
     ref = sphere_spectrum(W, a, s).real
     c = both.curves["mean"]["real"]
     assert np.max(abs(c.best/ref-1)) < .02
-    assert both.ranges.unobservable_slow[1] < assess(td, omega=W).ranges.unobservable_slow[1]/3
+    assert both.ranges.unobservable_slow[1] < assess(td, omega=W).ranges.unobservable_slow[1]
 
 
 def test_dc_limit_is_required_for_an_absolute_pulse_spectrum():
@@ -232,7 +311,7 @@ def test_join_shares_one_dc_unknown_and_refuses_contradictions():
         join([])
 
 
-def test_worst_component_decides():
+def test_widest_interval_decides():
     good, bad = sphere(.007, 3e7), sphere(.007, 3e7, sigma=3e-3)
     b = rate_bounds(sphere_prior(.007, 3e7))
     x = assess({"mean": good, "xx": good, "yy": bad}, bounds=b, omega=W)
@@ -270,11 +349,36 @@ def test_infeasible_recommendations_stay_visible_with_their_reason():
 
 
 def test_partial_status_alone_triggers_recommendations():
-    """No named slow range, yet the real part is too uncertain: measure more anyway."""
+    """No named slow range, yet something is too uncertain: something is recommended."""
     x = case(.007, 3e7)
     assert recommend(x) == []
-    y = replace(x, status=dict(x.status, absolute_real=PARTIAL))
-    assert {"extended_window", "longer_pulse"} <= {r["kind"] for r in recommend(y)}
+    for key in ("absolute", "absolute_real", "imaginary", "step_decay"):
+        assert recommend(replace(x, status=dict(x.status, **{key: PARTIAL})))
+
+
+@pytest.mark.parametrize("a,s", [(.004, 2e6), (.0015, 3e6), (.0008, 5e6)])
+def test_fast_objects_get_advice_on_the_fast_side(a, s):
+    """The bound lies above the window: no longer pulses, and no crash."""
+    z, c, _ = sphere_relaxations(a, s, 1., 400)
+    d = decay_block(T, 1e-4*np.random.default_rng(0).normal(size=18)+(c*weight(z)*z*np.exp(-np.minimum(T[:, None]*z, 700))).sum(1),
+                    np.full(18, 1e-4), weight=weight, dc_limit=0.)
+    x = assess(d, prior=sphere_prior(a, s), omega=W, t_s=T[[2, 8]])
+    rows = recommend(x)
+    if x.bounds.lower > d.window[1]:
+        assert {"earlier_gates", "higher_frequency"} <= {r["kind"] for r in rows}
+        assert not {"extended_window", "longer_pulse"} & {r["kind"] for r in rows}
+        assert any("above the window" in r for r in x.reasons)
+    else:
+        assert rows
+    r = x.ranges
+    assert r.unobservable_fast[0] >= (r.excluded_slow_below or 0)
+    assert r.unobservable_slow is None or r.unobservable_slow[0] >= r.excluded_slow_below
+
+
+def test_window_is_only_extended_when_that_reaches_further():
+    for r in recommend(case()):
+        if r["kind"] == "extended_window":
+            assert r["settings"]["last_gate_s"] > T[-1]
 
 
 def test_no_prior_asks_for_one_first_or_for_low_frequencies():

@@ -15,7 +15,7 @@ import time as _time
 import numpy as np
 from scipy.stats import norm
 
-from .identifiability import Limits, recommend as recommend_measurements
+from .identifiability import Limits, covers, recommend as recommend_measurements
 from .multisine import design as multisine_design
 from .waveform_model import (Candidate, KINDS, Scene, absolute_half_width, discriminability, discriminability_of,
                              information, positive_weights, predict, predicted_assessment, prior_covariance)
@@ -413,9 +413,9 @@ class AdaptivePlanner:
         if getattr(self, "_ident_key", None) != key:
             a = predicted_assessment(self.scene, self.segments)
             self._assessment = a
-            # A spectrum is identified where it was measured. A pulse alone needs a prior.
-            ok = a.bands.get("absolute_real") is not None
-            self._ident = {"identified": bool(ok), "status": dict(a.status), "bands_rad_s": dict(a.bands),
+            # The whole reporting band has to be identified, not a fragment of it.
+            ok = covers(a.bands.get("absolute"), [2*np.pi*f for f in self.scene.report_band_hz])
+            self._ident = {"identified": bool(ok), "report_band_hz": list(self.scene.report_band_hz), "status": dict(a.status), "bands_rad_s": dict(a.bands),
                            "observable_rad_s": a.ranges.observable, "unobservable_slow_rad_s": a.ranges.unobservable_slow,
                            "unobservable_fast_rad_s": a.ranges.unobservable_fast,
                            "excluded_below_rad_s": a.ranges.excluded_slow_below, "reasons": list(a.reasons),
@@ -433,7 +433,7 @@ class AdaptivePlanner:
         if self.identifiability() is None:
             return []
         c = self.scene.constraints
-        lim = Limits(f_min_hz=c.f_min_hz, max_duty=c.max_duty) if limits is None else limits
+        lim = Limits(f_min_hz=c.f_min_hz, f_max_hz=c.f_max_hz, first_gate_s=c.td_holdoff_s, max_duty=c.max_duty) if limits is None else limits
         coil = self.scene.pair.tx
         rows = recommend_measurements(self._assessment, lim, coil_tau_s=coil.inductance_h/coil.resistance_ohm)
         poses = [q for _, qs in self.segments for q in qs]
@@ -448,8 +448,8 @@ class AdaptivePlanner:
             r["time_s_per_pose"] = p.time_s if np.isfinite(p.time_s) else None
             if p.feasible:
                 a = predicted_assessment(self.scene, list(self.segments)+[(p, poses)])
-                r["predicted"] = {"status": dict(a.status), "bands_rad_s": dict(a.bands), "resolves": bool(
-                    a.bands.get("absolute_real") is not None and a.ranges.observable is not None),
+                r["predicted"] = {"status": dict(a.status), "bands_rad_s": dict(a.bands), "resolves": covers(
+                    a.bands.get("absolute"), [2*np.pi*f for f in self.scene.report_band_hz]),
                     "observable_rad_s": a.ranges.observable, "unobservable_slow_rad_s": a.ranges.unobservable_slow}
         return sorted(rows, key=lambda r: (not r.get("predicted", {}).get("resolves", False), not r["feasible"]))
 
@@ -467,7 +467,6 @@ class AdaptivePlanner:
         err = float(np.sqrt(num/den))
         # Only waveforms that were really used count, each at its own poses.
         dist = discriminability_of(self.scene, self.segments)["min_distance"] if self.segments else 0.0
-        ident = self.identifiability()
         reasons = []
         if len(self.poses) < self.stop.min_poses:
             reasons.append("poses")
@@ -475,7 +474,9 @@ class AdaptivePlanner:
             reasons.append("expected_error")
         if dist < self.stop.min_material_distance:
             reasons.append("material_distance")
-        if ident is None or not ident["identified"]:
+        # Slow to predict, and irrelevant while something else is missing.
+        ident = None if reasons else self.identifiability()
+        if not reasons and (ident is None or not ident["identified"]):
             reasons.append("identifiability")
         if not reasons:
             action = "STOP_SUFFICIENT"
@@ -509,8 +510,8 @@ def followup_candidate(scene, row):
         drive = min(c.pulse_drive_v, .95*c.max_current_a*r/max(settled, 1e-9))
         periods = int(np.clip(np.floor(c.max_time_s/(n/fs))-1, 3, 256))
         return Candidate("pulse", {"width_s": float(width), "drive_v": float(drive), "samples": int(n), "periods": periods})
-    if k in {"low_frequency_stepped_sine", "low_frequency_multisine"}:
-        f = [x for x in row.get("feasible_frequencies_hz", []) if c.f_min_hz <= x <= c.f_max_hz]
+    if k in {"low_frequency_stepped_sine", "low_frequency_multisine", "higher_frequency"}:
+        f = [x for x in row.get("feasible_frequencies_hz", q.get("frequencies_hz", [])) if c.f_min_hz <= x <= c.f_max_hz]
         if len(f) < 2:
             return None
         return Candidate("sine" if "stepped" in k else "multisine",

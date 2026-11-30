@@ -13,7 +13,8 @@ import numpy as np
 from .conventions import pack
 from .fd_inversion import apply_calibration, stack
 from .physics_validator import validate_relaxation
-from .relaxation_bounds import ObjectPrior, rate_bounds, bounds_with_fem, fem_mesh_path, mesh_outer_radius
+from .identifiability import covers
+from .relaxation_bounds import ObjectPrior, bounds_with_fem, fem_mesh_path, mesh_outer_radius, rate_bounds
 from .simulate import scan_poses
 from .sufficiency import SufficiencyGate, direction_coverage
 from .fd_inversion import STRICT_POSE
@@ -24,6 +25,7 @@ from .unified_benchmark import (EXCITED, INVERSE, PAIR, POSITION, excitation, ma
 from .waveform_model import Candidate, Constraints, Scene, entry_from_spectrum
 from .waveform_optimizer import AdaptivePlanner, StopRule
 
+SLOW_FLAGS = {"UNBOUNDED_SLOW_RELAXATION", "ABSOLUTE_SPECTRUM_UNIDENTIFIED"}
 WAVEFORMS = {"sine": "FD-MPT", "pulse": "TD-MPT", "multisine": "MS-MPT", "chirp": "CH-MPT"}
 SELECTIONS = tuple(WAVEFORMS)+("auto",)
 
@@ -62,7 +64,7 @@ class UnifiedSession:
     """Deterministic for a given seed and sequence of selections."""
 
     def __init__(self, *, waveform="auto", object_name="synthetic_anisotropic", seed=0, max_poses=30,
-                 reference=True, fem_root=None, object_prior=None):
+                 reference=True, fem_root=None, object_prior=None, report_band_hz=(3e3, 1.2e4)):
         if waveform not in SELECTIONS:
             raise ValueError("unknown waveform selection")
         objs = objects(fem_root)
@@ -72,14 +74,14 @@ class UnifiedSession:
         self.obj = objs[object_name]
         if object_prior is not None and not isinstance(object_prior, ObjectPrior):
             raise ValueError("object_prior must be an ObjectPrior")
-        self.object_prior = object_prior
+        self.object_prior, self.report_band_hz = object_prior, tuple(float(f) for f in report_band_hz)
         self.bounds = None if object_prior is None else session_bounds(object_prior, fem_root)
         self.pool = scan_poses(60, seed=seed+1)
         self.order = list(range(60))
         zeta, lib = demo_library()
         self.candidates = shortlist()
         scene = Scene(INVERSE, PAIR, scan_poses(2), POSITION, zeta, lib, constraints=Constraints(max_drive_v=1.),
-                      rx_gain=50., object_prior=object_prior)
+                      rx_gain=50., object_prior=object_prior, report_band_hz=self.report_band_hz)
         self.planner = AdaptivePlanner(scene, list(self.candidates.values()),
                                        stop=StopRule(max_relative_error=.05, min_poses=8, max_time_s=60., max_energy_j=5.))
         self.gates = {m: SufficiencyGate() for m in EXCITED}
@@ -94,7 +96,7 @@ class UnifiedSession:
                 w, self.obj(w), case_id=object_name, source=self.obj.source, dc_limit=0)
             self.reference_label = (f"FEM reference: {self.obj.source}" if self.reference.method == "FEM-MPT"
                                     else f"Reference: {self.obj.source} (not an FEM run)")
-        self._result = None
+        self._result = self._validation = self._panel = None
         self._last = None
         self._warnings = {m: [] for m in EXCITED}
         self._gate_state = None
@@ -143,15 +145,15 @@ class UnifiedSession:
             f = [t.frequency_hz for t in ex.design] if method == "FD-MPT" else (
                 ex.design.frequency_hz if method == "MS-MPT" else ex.analysis_hz)
             cal = ideal_calibration(bench, f)
-        self._result, self._validation = None, None
-        if len(scan) >= 7:
+        def tensor(assess):
+            if len(scan) < 7:
+                return None
             try:
-                self._result = process(scan, ex, INVERSE, position_m=POSITION, calibration=cal, dc_limit=0,
-                                       saturation_v=.99, bootstrap=8, object_prior=self.bounds)
+                return process(scan, ex, INVERSE, position_m=POSITION, calibration=cal, saturation_v=.99, bootstrap=8,
+                               object_prior=self.bounds, identifiability=assess)
             except ValueError as exc:
                 self.log[-1]["note"] = str(exc)
-        if self._result is not None:
-            self._validation = validate_relaxation(self._result)
+                return None
         if method == "TD-MPT":
             seen = [record_evidence(ex, r) for c in scan for r in (c.sample, c.air)]
             warnings = sorted({w for e in seen for w in e["reasons"]})
@@ -162,7 +164,17 @@ class UnifiedSession:
             untested = sorted({w for e in evidence for w in e["untested"]})
             spec = apply_calibration(stack(rows, confidence=conf), cal)
             state = self.gates[method].evaluate_spectrum(spec, INVERSE, POSITION, warnings=warnings, untested=untested)
-        self._gate_state = state
+        # The assessment is slow, so it runs now and then, and always before a verdict.
+        failed = {k for k, c in state["criteria"].items() if not c["pass"]}
+        assess = failed <= {"identifiability"} or len(scan) % 6 == 0
+        self._result, self._validation = tensor(assess), None
+        if self._result is not None and assess:
+            self._validation = validate_relaxation(self._result)
+            self._panel = dict(self._identifiability_panel() or {}, poses=len(scan)) or None
+        claim = self._claim() if assess else {"identified": False, "value": "not assessed at this pose"}
+        state["criteria"]["identifiability"].update(value=claim["value"])
+        state["criteria"]["identifiability"]["pass"] = claim["identified"]
+        self._gate_state = SufficiencyGate.finish(state["criteria"])
         self._warnings[method] = warnings
 
     def _td_gate(self, ex, warnings, untested):
@@ -177,26 +189,33 @@ class UnifiedSession:
         data = assemble(gates, [c.pose for c in self.scans["TD-MPT"]], ref)
         y, s = data.scaled()
         return self.gates["TD-MPT"].evaluate(y, s, INVERSE.design(POSITION, data.poses), 1, warnings=warnings,
-                                             untested=untested, identifiability=self._result_identifiability())
+                                             untested=untested)
 
-    def _result_identifiability(self):
+    def _claim(self):
+        """What the calculator and the validator allow the gate to say."""
         r = self._result
         if r is None:
-            return None
-        return {"identified": bool(r.quality.get("absolute_identified")) and bool(self._validation["passed"]),
-                "value": r.quality["identifiability"]["status"], "band_rad_s": r.quality.get("absolute_band_rad_s")}
+            return {"identified": False, "value": None}
+        q = r.quality.get("identifiability")
+        band, wanted = r.quality.get("absolute_band_rad_s"), [2*np.pi*f for f in self.report_band_hz]
+        return {"identified": bool(covers(band, wanted) and self._validation["passed"]),
+                "value": {"absolute": None if q is None else q["status"].get("absolute"),
+                          "blocking": self._validation["blocking"]}}
 
     def _decide(self, method):
         plan = self.planner.status()
         failed = [k for k, c in self._gate_state["criteria"].items() if not c["pass"]]
-        if failed == ["identifiability"] and self._result is not None:
-            # More poses cannot help: the data do not reach the slow relaxations.
-            self.decision = {"action": "REVIEW", "reason": "not_identifiable_add_recommended_measurement"}
-        elif self._gate_state["sufficient"] and self._result is not None:
-            self.decision = {"action": "STOP_SUFFICIENT", "reason": "all_sufficiency_criteria_passed"}
-        elif self._gate_state["sufficient"]:
+        if failed == ["identifiability"] and self._result is None:
             # Data look sufficient but no tensor came out of them: that is a fault.
             self.decision = {"action": "REVIEW", "reason": "reconstruction_failed"}
+        elif failed == ["identifiability"]:
+            # More poses cannot help: the data do not reach the slow relaxations.
+            blocking = self._validation["blocking"]
+            why = "not_identifiable_add_recommended_measurement" if not blocking or set(blocking) <= SLOW_FLAGS else (
+                "physics_check_"+blocking[0].lower())
+            self.decision = {"action": "REVIEW", "reason": why}
+        elif self._gate_state["sufficient"] and self._result is not None:
+            self.decision = {"action": "STOP_SUFFICIENT", "reason": "all_sufficiency_criteria_passed"}
         elif self._warnings[method]:
             self.decision = {"action": "REVIEW", "reason": "signal_warning"}
         elif plan["action"] == "STOP_BUDGET":
@@ -217,7 +236,7 @@ class UnifiedSession:
             s["recommendation"] = self.recommend()
         if self.log:
             s["plan"] = {("model_action" if k == "action" else k): v for k, v in self._plan.items()}
-            if s["terminal"] and "identifiability" in self._plan["pending"]:
+            if s["terminal"] and self.decision["reason"] == "not_identifiable_add_recommended_measurement":
                 s["followups"] = self.planner.followups()
             p = np.array([self.pool[e["pose_index"]] for e in self.log])
             s["coverage"] = {"direction": direction_coverage(INVERSE.design(POSITION, p)),
@@ -265,14 +284,18 @@ class UnifiedSession:
         out = {"result": {"method": r.method, "condition": r.quality["condition"],
                           "relaxation": r.quality.get("relaxation"), "absolute_identified": r.quality.get("absolute_identified"),
                           "assumption": r.quality.get("assumption")},
-               "identifiability": self._identifiability_panel()}
+               "identifiability": self._panel}
         f = np.geomspace(max(r.band[0], 2*np.pi*400), r.band[1], 40)/(2*np.pi)
         d = r.eigen()["frame"]
 
         def principal(x):
             return np.diagonal(d.T[None]@x@d[None], axis1=1, axis2=2)
         try:
-            m, _ = to_fd(r, f)
+            band = r.quality.get("absolute_band_rad_s")
+            if r.domain == "td" and band is not None:
+                f = np.geomspace(*band, 40)/(2*np.pi)
+            m, ok = to_fd(r, f)
+            f, m = f[ok], m[ok]
             std = converted_std(r, f, domain="fd")
             rep = r.eigen() if r.domain == "fd" else MPTResult(r.method, "fd", f, m, std, "table").eigen()
             lam = principal(m)
@@ -282,7 +305,8 @@ class UnifiedSession:
                           "points_x": r.axis.tolist() if r.domain == "fd" else [],
                           "points_re": (principal(r.tensors).real*1e6).T.tolist() if r.domain == "fd" else [],
                           "points_im": (principal(r.tensors).imag*1e6).T.tolist() if r.domain == "fd" else [],
-                          "common_frame_supported": rep["common_frame_supported"]}
+                          "common_frame_supported": rep["common_frame_supported"],
+                          "axis_status": self._axis_status()}
             out["mpt"]["interval_half_width_pct"] = self._interval_pct(f)
             if self.reference is not None:
                 g, _ = to_fd(self.reference, f)
@@ -315,6 +339,14 @@ class UnifiedSession:
         return out
 
 
+    def _axis_status(self):
+        """Identified or not, per plotted principal value, against its own size."""
+        q = self._result.quality.get("identifiability")
+        if q is None:
+            return None
+        return [("identified" if all(q["principal"].get(k, {}).get(n) == "identified" for n in ("absolute_real", "imaginary"))
+                 else "not identified on its own") for k in ("p1", "p2", "p3")]
+
     def _interval_pct(self, f):
         """Largest relative half width of the diagonal over the plotted axis, percent."""
         r = self._result
@@ -322,8 +354,9 @@ class UnifiedSession:
             iv = to_fd_interval(r, f[[0, len(f)//2, -1]])
         except ValueError:
             return None
-        h = max(float(np.max(c[p].half_width/np.maximum(np.hypot(c["real"].best, c["imag"].best), 1e-300)))
-                for c in iv.values() for p in ("real", "imag"))
+        own = [iv[k] for k in ("p1", "p2", "p3")]
+        size = np.max([np.hypot(c["real"].best, c["imag"].best) for c in own], axis=0)
+        h = max(float(np.max(c[p].half_width/np.maximum(size, 1e-300))) for c in own for p in ("real", "imag"))
         return 100*h if np.isfinite(h) else None
 
     def _identifiability_panel(self):
@@ -336,7 +369,9 @@ class UnifiedSession:
                 "unobservable_slow_rad_s": r["unobservable_slow"], "unobservable_fast_rad_s": r["unobservable_fast"],
                 "excluded_below_rad_s": r["excluded_slow_below"], "reasons": q["reasons"], "assumptions": q["assumptions"],
                 "physics_bound": None if b is None else {k: b[k] for k in (
-                    "lower_hard", "lower_percentiles", "upper_hard", "weakest_input", "sources", "plausible_slowest")},
+                    "lower_hard", "lower_percentiles", "upper_hard", "weakest_input", "sources", "plausible_slowest", "confidence",
+                    "dc_max_m3")},
+                "principal": q["principal"], "tests": q["tests"],
                 "recommendations": q["recommendations"], "validator": self._validation,
                 "meaning": "profile likelihood, noise only; unobservable is not absent"}
 

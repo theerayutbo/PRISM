@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -7,7 +9,7 @@ from prism.conventions import nrmse_percent, pack, unpack
 from prism.dsrf import (bootstrap, eigen_report, fd_kernel, fd_to_td, fit_fd, fit_td,
                         fit_tensor_fd, fit_tensor_td, identifiability, joint_diagonalise,
                         refine_grid, relaxation_grid, td_kernel, td_to_fd)
-from prism.relaxation_bounds import rate_bounds
+from prism.relaxation_bounds import Quantity, rate_bounds
 from prism.solver_benchmark import sphere_tensor
 from .td_case import sphere_prior
 
@@ -121,11 +123,15 @@ def test_wrong_dc_limit_shifts_absolute_but_not_difference():
     w = np.logspace(4, 5, 5)
     known = rate_bounds(sphere_prior(.004, 35e6))
     a = td_to_fd(T, lam, w, dc_limit=0., bounds=known)
-    b = td_to_fd(T, lam, w, dc_limit=1e-7, bounds=known)
+    with pytest.raises(ValueError, match="impossible"):
+        td_to_fd(T, lam, w, dc_limit=1e-7, bounds=known)
+    loose = rate_bounds(replace(sphere_prior(.004, 35e6), relative_permeability=Quantity(1., 1.001, "grade", "assumed", 1.)))
+    b = td_to_fd(T, lam, w, dc_limit=1e-10, bounds=loose)
+    assert not b["supported"].all() or np.isclose(loose.dc_max_m3, 0, atol=1e-9)
     wrong = td_to_fd(T, lam, w, dc_limit=0., bounds=rate_bounds(sphere_prior(.001, 35e6)))
     assert not wrong["supported"].any() and "contradict" in wrong["not_identifiable"][-1]
     assert np.allclose(a["difference"], b["difference"])
-    assert np.allclose(b["absolute"]-a["absolute"], 1e-7)
+    assert np.allclose(b["absolute"]-a["absolute"], 1e-10, atol=1e-13)
 
 
 def test_noise_regularisation_and_uncertainty_cover_truth():

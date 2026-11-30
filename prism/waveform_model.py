@@ -76,6 +76,7 @@ class Scene:
     background: bool = True
     constraints: Constraints = field(default_factory=Constraints)
     object_prior: ObjectPrior | None = None
+    report_band_hz: tuple = (3e3, 1.2e4)      # where an absolute spectrum is wanted
 
     def pose_information(self, poses=None):
         a = self.probe.design(self.position_m, self.poses if poses is None else poses)
@@ -466,7 +467,7 @@ def information(scene, pred, prior, *, information=None, poses=None):
 
 def slowest_allowed(prior):
     """(zeta, amplitude) of the sphere that the prior allows at its slow end. A planning
-    case: real objects are faster or equal, so a plan that resolves it is safe."""
+    case, not the worst one: an object with less amplitude is harder to see."""
     from .analytic import sphere_relaxations
     z, c, _ = sphere_relaxations(prior.outer_radius_m.high, 1.0 if prior.conductivity_s_m is None
                                  else prior.conductivity_s_m.high, prior.relative_permeability.high, 400)
@@ -476,11 +477,11 @@ def slowest_allowed(prior):
     return z, c
 
 
-def predicted_block(scene, pred, poses, relaxations, *, dc_limit=None):
+def predicted_block(scene, pred, poses, relaxations, *, dc_range=None):
     """Noise-free ScalarData of an isotropic object for one waveform at `poses`.
 
     Whitened with the predicted noise, so profile intervals are what the waveform could
-    achieve at best. dc_limit None leaves the DC limit of a spectrum unknown.
+    achieve at best. A spectrum leaves its DC limit unknown; a pulse takes `dc_range`.
     """
     from dataclasses import replace
     a = scene.probe.design(scene.position_m, np.asarray(poses, float))
@@ -496,51 +497,51 @@ def predicted_block(scene, pred, poses, relaxations, *, dc_limit=None):
     b = k[:, 1:]@np.asarray(c0)
     fd = pred.domain == "fd"
     window = (2*np.pi*pred.axis[0], 2*np.pi*pred.axis[-1]) if fd else (1/pred.axis[-1], 1/pred.axis[0])
-    return ScalarData(b, lambda z: rows(z)[:, 1:], static if fd and dc_limit is None else np.zeros((len(b), 0)),
-                      window, float(np.max(np.abs(b))), None if dc_limit is None else float(dc_limit),
-                      (pred.domain,))
+    dc = None if fd or dc_range is None else (float(dc_range[0]), float(dc_range[0]), float(dc_range[1]))
+    return ScalarData(b, lambda z: rows(z)[:, 1:], static if fd else np.zeros((len(b), 0)), window,
+                      float(np.max(np.abs(b))), dc, (pred.domain,))
 
 
-def _joined(scene, segments, bounds, dc_limit):
-    relaxations = slowest_allowed(scene.object_prior) if scene.object_prior is not None else None
-    if relaxations is None:
+def _joined(scene, segments, bounds, scale=1.0):
+    if scene.object_prior is not None:
+        z, c = slowest_allowed(scene.object_prior)
+    else:
         # Nothing is known: plan on the library mean, the bound stays absent.
-        c = np.mean([e.theta[1:, :3].mean(1) for e in scene.library], axis=0)
-        relaxations = (scene.zeta, np.maximum(c, 0))
-    kinds = {p.domain for p, q in segments}
-    dc = dc_limit if kinds == {"td"} else None
-    return join([predicted_block(scene, p, q, relaxations, dc_limit=dc) for p, q in segments])
+        z = scene.zeta
+        c = np.maximum(np.mean([e.theta[1:, :3].mean(1) for e in scene.library], axis=0), 0)
+    rng = None if bounds is None else (0.0, bounds.dc_max_m3)
+    return join([predicted_block(scene, p, q, (z, c*scale), dc_range=rng) for p, q in segments])
 
 
-def predicted_assessment(scene, segments, *, dc_limit=0.0, tolerance=0.1, omega=None):
+def predicted_assessment(scene, segments, *, tolerance=0.1, omega=None, amplitude_scale=1.0):
     """Identifiability that the waveforms in `segments` [(Prediction, poses), ...] would
-    give at best: prediction noise only, perfect poses, dipole model. A failing
-    prediction is reliable; a passing one is a necessary condition."""
+    give at best: prediction noise only, perfect poses, dipole model, the slowest sphere
+    the prior allows (times `amplitude_scale`). A failing prediction is reliable; a passing
+    one is a necessary condition."""
     segments = [(p, np.asarray(q, float)) for p, q in segments if p.rows.shape[0] and len(q)]
     if not segments:
         raise ValueError("no waveform to assess")
     b = None if scene.object_prior is None else rate_bounds(scene.object_prior)
-    d = _joined(scene, segments, b, dc_limit)
+    d = _joined(scene, segments, b, amplitude_scale)
     lo, hi = d.window
-    return assess(d, bounds=b, omega=np.geomspace(lo, hi, 7) if omega is None else omega, t_s=np.geomspace(1/hi, 1/lo, 6),
+    return assess(d, bounds=b, omega=np.geomspace(lo, hi, 9) if omega is None else omega, t_s=np.geomspace(1/hi, 1/lo, 6),
                   tolerance=tolerance, test_prior=False)
 
 
-def absolute_half_width(scene, segments, *, omega=None, dc_limit=0.0):
+def absolute_half_width(scene, segments, *, omega=None):
     """Cheap score: median relative half width of Re M over the reporting band, for the
     slowest object the prior allows. 1.0 or more means nothing useful is known."""
     segments = [(p, np.asarray(q, float)) for p, q in segments if p.rows.shape[0] and len(q)]
     if not segments or scene.object_prior is None:
         return 1.0
     b = rate_bounds(scene.object_prior, draws=200)
-    w = 2*np.pi*np.geomspace(2e3, 1.6e4, 3) if omega is None else axis(omega, "omega")
+    w = 2*np.pi*np.geomspace(*scene.report_band_hz, 3) if omega is None else axis(omega, "omega")
     try:
-        q = quantity_intervals(_joined(scene, segments, b, dc_limit), low_rate=b.lower, omega=w, cap=b.amplitude_max_m3,
+        q = quantity_intervals(_joined(scene, segments, b), low_rate=b.lower, omega=w, cap=b.amplitude_max_m3,
                                per_decade=8)
     except ValueError:
         return 1.0
-    size = np.hypot(q["real"].best, q["imag"].best)
-    h = np.median(q["real"].half_width/np.maximum(size, 1e-300))
+    h = np.median(q["real"].ratio)
     return float(min(h, 1.0)) if np.isfinite(h) else 1.0
 
 

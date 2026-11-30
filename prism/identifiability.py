@@ -31,22 +31,35 @@ class ScalarData:
 
     Any number of blocks: decays (with their pulse weights) and spectra (real and
     imaginary parts). `kernel` maps candidate rates to the whitened design. `offset` is
-    either (n, 0) or one column for an unknown DC limit. `dc` is the known DC limit, or
-    None when it is unknown or does not appear in the data.
+    either (n, 0) or one column for an unknown DC limit. `dc` is (low, value, high) when
+    the DC limit is known or bounded from outside, else None.
     """
     b: np.ndarray
     kernel: object
     offset: np.ndarray
     window: tuple
     scale: float
-    dc: float | None = None
+    dc: tuple | None = None
     domains: tuple = ()
 
     def design(self, zeta):
         return self.kernel(np.asarray(zeta, float))
 
 
-def decay_block(t_s, values, sigma, *, weight=None, edges=None, dc_limit=None):
+def _dc_triple(dc_limit, dc_range):
+    if dc_limit is None and dc_range is None:
+        return None
+    lo, hi = (dc_limit, dc_limit) if dc_range is None else (float(v) for v in dc_range)
+    if not (np.isfinite(lo) and np.isfinite(hi) and lo <= hi):
+        raise ValueError("invalid DC range")
+    mid = (lo+hi)/2 if dc_limit is None else float(dc_limit)
+    if not lo <= mid <= hi:
+        raise ValueError("DC limit outside its own range")
+    return float(lo), float(mid), float(hi)
+
+
+def decay_block(t_s, values, sigma, *, weight=None, edges=None, dc_limit=None, dc_range=None):
+    """A decay holds no DC limit. `dc_limit` is an outside value, `dc_range` its bounds."""
     t = axis(t_s, "t")
     y, s = np.asarray(values, float), np.broadcast_to(np.asarray(sigma, float), t.shape)
     if y.shape != t.shape or not np.isfinite(y).all() or not np.all(np.isfinite(s) & (s > 0)):
@@ -56,7 +69,7 @@ def decay_block(t_s, values, sigma, *, weight=None, edges=None, dc_limit=None):
         w = None if weight is None else np.asarray(weight(z), float)
         return td_kernel(t, z, w, edges)/s[:, None]
     return ScalarData(y/s, kernel, np.zeros((len(t), 0)), (1/t[-1], 1/t[0]), float(np.max(np.abs(y))),
-                      None if dc_limit is None else float(dc_limit), ("td",))
+                      _dc_triple(dc_limit, dc_range), ("td",))
 
 
 def spectrum_block(frequency_hz, values, sigma, *, dc_limit=None):
@@ -73,29 +86,46 @@ def spectrum_block(frequency_hz, values, sigma, *, dc_limit=None):
         return np.vstack([k.real, k.imag])
     off = np.zeros((2*len(w), 0)) if dc_limit is not None else np.r_[1/s, np.zeros(len(w))][:, None]
     return ScalarData(np.r_[shifted.real/s, shifted.imag/s], kernel, off, (w[0], w[-1]), float(np.max(np.abs(y))),
-                      None if dc_limit is None else float(dc_limit), ("fd",))
+                      _dc_triple(dc_limit, None), ("fd",))
 
 
 def join(blocks):
-    """Stack blocks of the same object value. An unknown DC limit is one shared unknown."""
+    """Stack blocks of the same object value. An unknown DC limit is one shared unknown.
+
+    A spectrum with a fixed DC limit cannot be joined with one that leaves it free. What
+    a decay states about the DC limit is dropped as soon as a spectrum is present.
+    """
     blocks = list(blocks)
     if not blocks:
         raise ValueError("no data")
-    known = {b.dc for b in blocks if b.dc is not None}
     free = [b.offset.shape[1] > 0 for b in blocks]
-    if len(known) > 1 or (known and any(free)):
+    fixed = {b.dc for b in blocks if "fd" in b.domains and b.dc is not None}
+    if len(fixed) > 1 or (fixed and any(free)):
         raise ValueError("blocks disagree about the DC limit")
     off = np.zeros((sum(len(b.b) for b in blocks), 1 if any(free) else 0))
     if any(free):
         off[:, 0] = np.concatenate([b.offset[:, 0] if f else np.zeros(len(b.b)) for b, f in zip(blocks, free)])
+    dc = fixed.pop() if fixed else None
+    if not any("fd" in b.domains for b in blocks):
+        ranges = [b.dc for b in blocks if b.dc is not None]
+        if len(ranges) == len(blocks):
+            lo, hi = max(r[0] for r in ranges), min(r[2] for r in ranges)
+            if lo > hi:
+                raise ValueError("blocks disagree about the DC limit")
+            dc = (lo, float(np.clip(np.mean([r[1] for r in ranges]), lo, hi)), hi)
     return ScalarData(np.concatenate([b.b for b in blocks]), lambda z: np.vstack([b.kernel(z) for b in blocks]), off,
                       (min(b.window[0] for b in blocks), max(b.window[1] for b in blocks)), max(b.scale for b in blocks),
-                      known.pop() if known else None, tuple(sorted({d for b in blocks for d in b.domains})))
+                      dc, tuple(sorted({d for b in blocks for d in b.domains})))
 
 
 # ---------------------------------------------------------------- profile likelihood
 
-def candidate_rates(low, high, *, per_decade=16):
+# Few-pole objects at high signal need a dense grid: with 16 per decade their misfit on the
+# grid exceeds the noise and the intervals come out too narrow. 64 and 160 agree.
+PER_DECADE = 64
+
+
+def candidate_rates(low, high, *, per_decade=PER_DECADE):
     lo, hi = positive(low, "low rate"), positive(high, "high rate")
     if hi <= lo:
         raise ValueError("invalid rate range")
@@ -103,7 +133,34 @@ def candidate_rates(low, high, *, per_decade=16):
     return np.geomspace(lo, hi, n)
 
 
-CAP_WEIGHT = 1e5
+CAP_WEIGHT = 1e4
+
+
+def _columns_nnls(a, b, start):
+    """NNLS by column generation. Same optimum as the full problem.
+
+    Successive solves along a frontier share most of their support, so starting from the
+    last one is several times faster than scanning every candidate rate again.
+    """
+    n = a.shape[1]
+    use = np.zeros(n, bool)
+    use[start] = True
+    if not use.any():
+        use[int(np.argmax(a.T@b))] = True
+    for _ in range(200):
+        idx = np.flatnonzero(use)
+        x, _ = nnls(a[:, idx], b, maxiter=200*len(idx))
+        # Neighbouring rates are nearly collinear, so a tiny gradient can still hide a long
+        # way to the optimum. The limit sits just above the rounding noise of the cap row.
+        g = a.T@(b-a[:, idx]@x)
+        g[idx] = 0
+        bad = np.flatnonzero(g > 1e-6)
+        if not len(bad):
+            full = np.zeros(n)
+            full[idx] = x
+            return full
+        use[bad[np.argsort(-g[bad])[:6]]] = True
+    return nnls(a, b, maxiter=80*n)[0]
 
 
 class Profile:
@@ -115,7 +172,7 @@ class Profile:
     """
 
     def __init__(self, data, zeta, *, delta_chi2=4.0, cap=None):
-        self.z = axis(zeta, "zeta")
+        self.z, self.last = axis(zeta, "zeta"), None
         a = data.design(self.z)
         norm = np.linalg.norm(a, axis=0)
         # Rates without signal in these data say nothing about their amplitude. They are
@@ -163,7 +220,8 @@ class Profile:
             rhs.append(rho*target/scale)
         if extra:
             a, b = np.vstack([a]+extra), np.r_[b, rhs]
-        x, _ = nnls(a, b, maxiter=80*a.shape[1])
+        x = _columns_nnls(a, b, self.last if self.last is not None else [])
+        self.last = np.flatnonzero(x)
         x = x[:self.a.shape[1]]
         return x, float(np.linalg.norm(self.a@x-self.b))
 
@@ -296,7 +354,7 @@ class RateRanges:
         return d
 
 
-def observable_rates(data, *, low, high=None, excluded_below=None, threshold=None, fraction=0.2, cap=None, per_decade=16,
+def observable_rates(data, *, low, high=None, excluded_below=None, threshold=None, fraction=0.2, cap=None, per_decade=32,
                      delta_chi2=4.0, detect=9.0):
     """Rates at which a relaxation above the threshold could not go unnoticed.
 
@@ -343,14 +401,15 @@ def spectrum_weights(zeta, omega):
 
 @dataclass(frozen=True)
 class IntervalCurve:
-    """Values with profile intervals. status is per point. ratio is the half width over
-    the size that the tolerance refers to."""
+    """Values with profile intervals. `size` is what the tolerance refers to, `ratio` the
+    half width over it, `status` per point."""
     axis: np.ndarray
     low: np.ndarray
     best: np.ndarray
     high: np.ndarray
-    status: tuple
+    size: np.ndarray
     ratio: np.ndarray
+    status: tuple
 
     @property
     def half_width(self):
@@ -362,18 +421,17 @@ class IntervalCurve:
                 "status": list(self.status)}
 
 
-def _status(low, high, size, tolerance, possible=True):
-    if not possible or not (np.isfinite(low) and np.isfinite(high)):
-        return UNIDENTIFIED
-    return IDENTIFIED if (high-low)/2 <= tolerance*size else PARTIAL
+def _grade(ratio, tolerance):
+    return tuple(UNIDENTIFIED if not np.isfinite(r) else IDENTIFIED if r <= tolerance else PARTIAL for r in ratio)
 
 
 def _curve(ax, rows, size, tolerance, possible=True):
     lo, mid, hi = np.asarray(rows, float).T
+    size = np.maximum(np.asarray(size, float), 1e-300)
     with np.errstate(invalid="ignore"):
-        ratio = np.where(np.isfinite(lo) & np.isfinite(hi), (hi-lo)/2/np.maximum(size, 1e-300), np.inf)
+        ratio = np.where(np.isfinite(lo) & np.isfinite(hi), (hi-lo)/2/size, np.inf)
     ratio = ratio if possible else np.full(len(ratio), np.inf)
-    return IntervalCurve(ax, lo, mid, hi, tuple(_status(p, q, s, tolerance, possible) for p, q, s in zip(lo, hi, size)), ratio)
+    return IntervalCurve(ax, lo, mid, hi, size, ratio, _grade(ratio, tolerance))
 
 
 def _run(ax, ratio, tolerance):
@@ -399,22 +457,49 @@ def _overall(status):
     return UNIDENTIFIED if all(v == UNIDENTIFIED for v in status) else PARTIAL
 
 
-def fit_profile(data, *, low_rate, high_rate=None, cap=None, per_decade=16, delta_chi2=4.0):
+def _overlap(*bands):
+    if any(b is None for b in bands):
+        return None
+    lo, hi = max(b[0] for b in bands), min(b[1] for b in bands)
+    return (lo, hi) if hi > lo*(1+1e-9) else None
+
+
+def narrowed(assessment, name, bad, tolerance):
+    """Assessment with some sampled points of one quantity withdrawn."""
+    from dataclasses import replace
+    if not np.any(bad):
+        return assessment
+    ratio = np.where(bad, np.inf, assessment.ratios[name])
+    key = "decay" if name == "step_decay" else "real"
+    ax = getattr(next(iter(assessment.curves.values()))[key], "axis")
+    return replace(assessment, ratios=dict(assessment.ratios, **{name: ratio}),
+                   status=dict(assessment.status, **{name: _overall(_grade(ratio, tolerance))}),
+                   bands=dict(assessment.bands, **{name: _run(ax, ratio, tolerance)}),
+                   reasons=assessment.reasons+(f"the relaxation fit leaves its own interval ({name.replace('_', ' ')})",))
+
+
+def covers(band, wanted):
+    """Whether an identified band holds the whole wanted range."""
+    return bool(band is not None and band[0] <= wanted[0]*(1+1e-6) and band[1] >= wanted[1]*(1-1e-6))
+
+
+def fit_profile(data, *, low_rate, high_rate=None, cap=None, per_decade=PER_DECADE, delta_chi2=4.0):
     # With an amplitude cap the fast side can be left open too; without one it is cut
     # ten times above the window, which is then an assumption.
     hi = data.window[1]*(10 if cap is None else 100) if high_rate is None else float(high_rate)
-    return Profile(data, candidate_rates(min(low_rate, data.window[1]/2), hi, per_decade=per_decade),
-                   delta_chi2=delta_chi2, cap=cap)
+    low = min(low_rate, data.window[1]/2)
+    return Profile(data, candidate_rates(low, max(hi, 100*low), per_decade=per_decade), delta_chi2=delta_chi2, cap=cap)
 
 
 def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, tolerance=0.1, cap=None, bounded=True,
-                       per_decade=16, delta_chi2=4.0):
+                       per_decade=PER_DECADE, delta_chi2=4.0):
     """Profile intervals of the absolute spectrum and of the ideal step-off decay.
 
     `low_rate` is the slowest candidate. With a physics bound this is that bound. Without
     one (`bounded=False`) candidates only reach three decades below the window; the real
     part is then identified only if the data contain a spectrum, whose DC unknown absorbs
-    anything slower. Real parts need a DC limit, known (`data.dc`) or fitted.
+    anything slower. Real parts need a DC limit: fitted from a spectrum, or bounded from
+    outside (`data.dc`), in which case its whole range belongs to the interval.
     """
     p = fit_profile(data, low_rate=low_rate, high_rate=high_rate, cap=cap, per_decade=per_decade, delta_chi2=delta_chi2)
     free = data.offset.shape[1] > 0
@@ -429,7 +514,7 @@ def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, 
         re, im = np.array(re), np.array(im)
         known = free or data.dc is not None
         if not free and data.dc is not None:
-            re = re+data.dc
+            re = re+np.asarray(data.dc)
         size = np.hypot(re[:, 1], im[:, 1])
         # Spectral data measure the real part; pulse data only infer it.
         direct = bounded or "fd" in data.domains
@@ -442,19 +527,56 @@ def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, 
     return out
 
 
-def prior_test(data, bounds, *, limit=9.0, per_decade=16):
+# ---------------------------------------------------------------- tests of the statement
+
+# Sum over the principal directions. When the bound is exactly true, with no margin, about
+# 7 percent of synthetic scans exceed it. A false alarm costs a measurement, a missed
+# contradiction a wrong spectrum.
+PRIOR_LIMIT = 4.0
+
+
+def prior_test(blocks, bounds, *, per_decade=PER_DECADE):
     """Do the data contradict the stated object?
 
-    Compares the best fit allowed by the bound (rates and amplitude) with the best fit
-    without it. A large improvement means the object is larger, more conductive or more
-    magnetic than stated, or that something else (drift, background) decays slowly.
+    For every value (principal directions, not their mean: a mean hides what one direction
+    shows) the best fit allowed by the bound is compared with the best fit without it. A
+    large improvement means the object is larger, more conductive or more magnetic than
+    stated, or that something else (drift, background) decays slowly. A fitted DC limit
+    must be possible for the stated permeability.
     """
-    con = fit_profile(data, low_rate=bounds.lower, cap=bounds.amplitude_max_m3, per_decade=per_decade)
-    lo = min(con.z[0], data.window[0])/1000
-    extra = candidate_rates(lo, con.z[0], per_decade=per_decade)[:-1]
-    free = Profile(data, np.concatenate([extra, con.z]))
-    gain = max(con.best-free.best, 0.0)/free.birge
-    return {"delta_chi2": float(gain), "limit": float(limit), "contradicted": bool(gain > limit)}
+    if isinstance(blocks, ScalarData):
+        blocks = {"value": blocks}
+    gains, dc = {}, {}
+    for name, data in blocks.items():
+        con = fit_profile(data, low_rate=bounds.lower, cap=bounds.amplitude_max_m3, per_decade=per_decade, delta_chi2=9.0)
+        lo = min(con.z[0], data.window[0])/1000
+        extra = candidate_rates(lo, con.z[0], per_decade=16)[:-1]
+        free = Profile(data, np.concatenate([extra, con.z]))
+        gains[name] = float(max(con.best-free.best, 0.0)/free.birge)
+        if data.offset.shape[1]:
+            low, value, high = con.functional(np.zeros(con.k), offset=1.0)
+            slack = .03*data.scale
+            dc[name] = {"dc_m3": [float(low), float(value), float(high)],
+                        "contradicted": bool(high < -slack or low > bounds.dc_max_m3+slack)}
+    total = float(sum(gains.values()))
+    bad = total > PRIOR_LIMIT or any(d["contradicted"] for d in dc.values())
+    return {"delta_chi2": gains, "sum": total, "limit": PRIOR_LIMIT, "dc": dc, "contradicted": bool(bad)}
+
+
+def consistency_test(parts, *, low_rate, cap=None, limit=16.0):
+    """Can one object explain several data sets? parts: list of {name: ScalarData}.
+
+    Joint misfit against the separate misfits, per value, on the same candidate rates.
+    """
+    out = {}
+    for name in parts[0]:
+        each = [q[name] for q in parts]
+        hi = max(d.window[1] for d in each)*(10 if cap is None else 100)
+        z = candidate_rates(min(low_rate, min(d.window[1] for d in each)/2), hi)
+        alone = [Profile(d, z, cap=cap) for d in each]
+        both = Profile(join(each), z, cap=cap)
+        out[name] = float(max(both.best-sum(p.best for p in alone), 0.0)/max(p.birge for p in alone))
+    return {"delta_chi2": out, "limit": limit, "inconsistent": any(v > limit for v in out.values())}
 
 
 # ---------------------------------------------------------------- assessment
@@ -465,33 +587,46 @@ class Assessment:
     bounds: RateBounds | None
     status: dict
     bands: dict
+    principal: dict
     reasons: tuple
     assumptions: tuple
     missing_decades: float
-    prior_test: dict = field(default_factory=dict)
+    window: tuple
+    domains: tuple
+    tests: dict = field(default_factory=dict)
     curves: dict = field(default_factory=dict)
+    ratios: dict = field(default_factory=dict)      # tensor level, per point; not serialised
+
+    @property
+    def bounded(self):
+        return self.ranges.excluded_slow_below is not None
 
     @property
     def identified(self):
-        return self.status.get("absolute_real") == IDENTIFIED and self.status.get("step_decay") == IDENTIFIED
+        return self.status.get("absolute") == IDENTIFIED and self.status.get("step_decay") == IDENTIFIED
 
     def to_dict(self):
         return {"ranges": self.ranges.to_dict(), "bounds": None if self.bounds is None else self.bounds.to_dict(),
-                "status": dict(self.status), "bands": dict(self.bands), "reasons": list(self.reasons),
-                "assumptions": list(self.assumptions), "missing_decades": self.missing_decades,
-                "prior_test": dict(self.prior_test),
+                "status": dict(self.status), "bands": dict(self.bands), "principal": dict(self.principal),
+                "reasons": list(self.reasons), "assumptions": list(self.assumptions),
+                "missing_decades": self.missing_decades, "window": list(self.window), "domains": list(self.domains),
+                "tests": dict(self.tests),
                 "intervals": {k: {n: c.to_dict() for n, c in v.items()} for k, v in self.curves.items()},
-                "interval_meaning": "profile likelihood, delta chi2 = 4, noise only; scaled up by residuals above noise"}
+                "interval_meaning": "profile likelihood, delta chi2 = 4, noise only; scaled up by residuals above noise; "
+                                    "conditional on the stated object"}
 
 
-def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0.1, fraction=0.2, test_prior=True):
+def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0.1, fraction=0.2, test_prior=True, parts=None):
     """Full assessment of one data set.
 
-    blocks: ScalarData, or a dict of ScalarData such as mean/xx/yy/zz. Every diagonal of
-    a positive semidefinite relaxation tensor is a nonnegative spectrum, so the scalar
-    profile applies to each. Ranges come from the first block, statuses from the worst.
-    prior: ObjectPrior, or bounds: RateBounds. Without either nothing limits how slow a
-    relaxation may be, and whatever depends on slow terms is `unidentified`.
+    blocks: ScalarData, or a dict of them. With several values, "mean" gives the rate
+    ranges and the others (principal directions) decide. The tensor-level status refers
+    the widest interval to the largest principal value at that point; `principal` holds
+    the status of each value against its own size, so a weak axis cannot hide behind a
+    strong one. prior: ObjectPrior, or bounds: RateBounds. Without either nothing limits
+    how slow a relaxation may be, and whatever depends on slow terms is `unidentified`.
+    parts: the data sets behind joined blocks, tested for being the same object.
+    test_prior: True, False, or the result of a `prior_test` on these very blocks.
     """
     if isinstance(blocks, ScalarData):
         blocks = {"mean": blocks}
@@ -500,16 +635,26 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
     if prior is not None and not isinstance(prior, ObjectPrior):
         raise ValueError("ObjectPrior required")
     b = bounds if bounds is not None else (None if prior is None else rate_bounds(prior))
-    main = next(iter(blocks.values()))
+    main = blocks.get("mean", next(iter(blocks.values())))
+    values = {k: v for k, v in blocks.items() if k != "mean"} or {"mean": main}
     edge = main.window[0]
-    test = prior_test(main, b) if b is not None and test_prior else {}
-    bounded = b is not None and not test.get("contradicted", False)
+    tests = {}
+    if b is not None and test_prior:
+        tests["prior"] = test_prior if isinstance(test_prior, dict) else prior_test(values, b)
+    refuted = tests.get("prior", {}).get("contradicted", False)
+    bounded = b is not None and not refuted
     floor = b.lower if bounded else edge/1000
     cap = b.amplitude_max_m3 if bounded else None
     low = min(floor, main.window[1]/2)
-    reasons, curves, status, bands = [], {}, {}, {}
-    if test.get("contradicted"):
-        reasons.append(f"the data contradict the stated object (delta chi2 {test['delta_chi2']:.3g}); its bound is not used")
+    reasons, curves = [], {}
+    if refuted:
+        reasons.append("the data contradict the stated object; its bound is not used")
+    mixed = False
+    if parts is not None:
+        tests["consistency"] = consistency_test(parts, low_rate=floor, cap=cap)
+        mixed = tests["consistency"]["inconsistent"]
+        if mixed:
+            reasons.append("the data sets contradict each other: not one object, or a systematic error between them")
     try:
         r = observable_rates(main, low=low, cap=cap, fraction=fraction)
     except ValueError as exc:
@@ -519,22 +664,32 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
     obs = r.observable
     if obs is not None:
         obs = (max(obs[0], possible), obs[1])
-        obs = obs if obs[1] > obs[0] else None
+        obs = obs if obs[1] > obs[0]*(1+1e-9) else None
     top = obs[0] if obs is not None else max(edge, low*1.001)
     slow = (float(possible), float(top)) if top > possible*(1+1e-6) else None
-    fast = r.unobservable_fast if obs is not None else (float(top), np.inf)
+    # What the physics excludes is not also "unobservable".
+    fast = (float(max(obs[1] if obs is not None else top, possible)), np.inf)
     r = RateRanges(obs, slow, fast, float(b.lower) if bounded else None, r.grid, r.limit_m3, r.threshold_m3, r.criterion)
-    for name, d in blocks.items():
+    for name, d in values.items():
         q = quantity_intervals(d, low_rate=floor, omega=omega, t_s=t_s, tolerance=tolerance, cap=cap, bounded=bounded)
         curves[name] = {k: q[k] for k in ("real", "imag", "decay") if k in q}
+    status, bands, ratios, principal = {}, {}, {}, {}
     for key, name in (("real", "absolute_real"), ("imag", "imaginary"), ("decay", "step_decay")):
-        have = [c[key] for c in curves.values() if key in c]
+        have = {k: c[key] for k, c in curves.items() if key in c}
         if not have:
             continue
-        worst = [UNIDENTIFIED if UNIDENTIFIED in q else PARTIAL if PARTIAL in q else IDENTIFIED
-                 for q in zip(*(c.status for c in have))]
-        status[name] = _overall(worst)
-        bands[name] = _run(have[0].axis, np.max([c.ratio for c in have], axis=0), tolerance)
+        size = np.max([c.size for c in have.values()], axis=0)
+        ratio = np.max([np.where(np.isfinite(c.ratio), c.half_width/size, np.inf) for c in have.values()], axis=0)
+        ratios[name] = np.full(len(ratio), np.inf) if mixed else ratio
+        ax = next(iter(have.values())).axis
+        status[name], bands[name] = _overall(_grade(ratios[name], tolerance)), _run(ax, ratios[name], tolerance)
+        for k, c in have.items():
+            principal.setdefault(k, {})[name] = _overall(_grade(np.full(len(ax), np.inf) if mixed else c.ratio, tolerance))
+    if "absolute_real" in ratios:
+        both = np.maximum(ratios["absolute_real"], ratios["imaginary"])
+        w = next(iter(curves.values()))["real"].axis
+        ratios["absolute"] = both
+        status["absolute"], bands["absolute"] = _overall(_grade(both, tolerance)), _run(w, both, tolerance)
     pulse_only = set(main.domains) == {"td"}
     missing = 0.0
     if not bounded:
@@ -548,21 +703,35 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
     if bounded and b.upper_hard is not None and obs is not None and b.upper_hard < obs[0]:
         reasons.append(f"the slowest mode of this object is slower than {b.upper_hard:.4g} rad/s and lies outside the "
                        "observable range")
+    if bounded and b.lower > main.window[1]:
+        reasons.append(f"every relaxation of this object is faster than {b.lower:.4g} rad/s, above the window")
     if obs is None:
         reasons.append("no rate range is observable at the stated threshold")
-    if status.get("absolute_real") not in (None, IDENTIFIED):
+    if status.get("absolute") not in (None, IDENTIFIED):
         if main.dc is None and not main.offset.shape[1]:
             reasons.append("the DC limit is unknown")
+        elif main.dc is not None and main.dc[2] > main.dc[0]:
+            reasons.append(f"the object may be magnetic: the DC limit lies anywhere between {main.dc[0]:.3g} and "
+                           f"{main.dc[2]:.3g} m^3")
         reasons.append("pulse-only data are insufficient for the absolute spectrum over the whole band" if pulse_only
                        else "the absolute spectrum is not identified over the whole band")
     if status.get("step_decay") not in (None, IDENTIFIED):
-        reasons.append("the step-off decay depends on relaxations these data barely excite")
-    return Assessment(r, b, status, bands, tuple(reasons), b.assumptions if bounded else (), missing, test, curves)
+        reasons.append("the step-off decay is not identified at every time")
+    weak = [k for k, v in principal.items() if v.get("absolute_real", IDENTIFIED) != IDENTIFIED
+            or v.get("imaginary", IDENTIFIED) != IDENTIFIED]
+    if weak and len(principal) > 1:
+        reasons.append("not identified on their own: "+", ".join(sorted(weak)))
+    return Assessment(r, b, status, bands, principal, tuple(reasons), b.assumptions if bounded else (), missing,
+                      tuple(float(v) for v in main.window), main.domains, tests, curves, ratios)
 
 
 def term_flags(zeta, ranges):
-    """`ranges`: RateRanges or its dict. Per reported relaxation term: 'observable', 'unobservable_slow', 'unobservable_fast'
-    or 'excluded_by_physics'. Only observable terms may be shown as reconstructed."""
+    """`ranges`: RateRanges or its dict. Per reported relaxation term: 'observable',
+    'unobservable_slow', 'unobservable_fast' or 'excluded_by_physics'.
+
+    'observable' is a statement about the rate range. A single term of a grid fit is not
+    identified individually; only quantities that sum over terms can be.
+    """
     z = np.asarray(zeta, float)
     r = ranges if isinstance(ranges, dict) else ranges.to_dict()
     out = np.full(len(z), "unobservable_fast", dtype=object)
@@ -582,12 +751,14 @@ def term_flags(zeta, ranges):
 class Limits:
     """What the instrument and the coil allow for an additional measurement."""
     f_min_hz: float = 100.0
+    f_max_hz: float = 1e5
+    first_gate_s: float = 8e-6
     max_window_s: float = 0.05
     max_pulse_s: float = 5e-3
     max_duty: float = 0.2
 
     def __post_init__(self):
-        for v in (self.f_min_hz, self.max_window_s, self.max_pulse_s, self.max_duty):
+        for v in (self.f_min_hz, self.f_max_hz, self.first_gate_s, self.max_window_s, self.max_pulse_s, self.max_duty):
             positive(v, "instrument limit")
 
 
@@ -598,55 +769,66 @@ def recommend(assessment, limits=Limits(), *, coil_tau_s=None):
     would achieve on a given bench. `feasible` is judged against `limits`; a setting
     outside them is still listed with what blocks it.
     """
-    r, b = assessment.ranges, assessment.bounds
-    if assessment.identified and r.unobservable_slow is None:
+    a = assessment
+    r, b = a.ranges, a.bounds
+    complete = all(a.status.get(k, IDENTIFIED) == IDENTIFIED for k in ("absolute", "absolute_real", "imaginary", "step_decay"))
+    if complete and r.unobservable_slow is None:
         return []
-    bounded = r.excluded_slow_below is not None
-    edge = r.observable[0] if r.observable is not None else r.unobservable_slow[1]
     out = []
-    if not bounded:
-        why = ("state size, permeability and conductivity limits: without them no pulse measurement can exclude slower "
-               "relaxations" if b is None else
-               "re-check the stated size, conductivity and permeability: the data contradict them")
-        out.append({"kind": "object_prior", "target_rad_s": None, "settings": {}, "feasible": True, "blocked_by": [],
-                    "why": why})
-        target = edge/10
-    else:
-        target = b.lower
-        edge = max(edge, target*3)
+
+    def add(kind, why, *, target=None, settings=None, blocked=(), **extra):
+        out.append({"kind": kind, "target_rad_s": None if target is None else float(target), "settings": settings or {},
+                    "feasible": not blocked, "blocked_by": list(blocked), "why": why, **extra})
+    if a.tests.get("consistency", {}).get("inconsistent"):
+        add("repeat_on_one_object", "the data sets contradict each other: check that object, pose and calibration are the same")
+    if not a.bounded:
+        add("object_prior", "state size, permeability and conductivity limits: without them no pulse measurement can exclude "
+            "slower relaxations" if b is None else
+            "re-check the stated size, conductivity and permeability: the data contradict them")
+    lo, hi = a.window
+    target = b.lower if a.bounded else (r.observable[0] if r.observable else lo)/10
+    slow_side = r.unobservable_slow is not None or not a.bounded or target < lo
+    if a.bounded and b.lower > hi:
+        # Everything this object does happens before the first gate or above the band.
+        gate, f = .3/b.lower, b.lower/(2*np.pi)
+        add("earlier_gates", "the object decays before the first gate", target=b.lower, settings={"first_gate_s": float(gate)},
+            blocked=[f"needs {gate:.3g} s, below {limits.first_gate_s:.3g} s"] if gate < limits.first_gate_s else [])
+        add("higher_frequency", "the object responds above the measured band", target=b.lower,
+            settings={"frequencies_hz": [float(q) for q in np.geomspace(.2*f, 3*f, 6)]},
+            blocked=[f"needs {3*f:.3g} Hz, above {limits.f_max_hz:.3g} Hz"] if 3*f > limits.f_max_hz else [])
+        slow_side = False
     likely = None if b is None else (b.fem.get("envelope_rad_s") or [None])[0]
-    window, width = 1/target, 0.7/target
-    blocked = []
-    if window > limits.max_window_s:
-        blocked.append(f"window {window:.3g} s exceeds {limits.max_window_s:.3g} s")
-    half = 1.2*window
-    out.append({"kind": "extended_window", "target_rad_s": float(target), "settings": {
-        "last_gate_s": float(window), "half_period_s": float(half)}, "feasible": not blocked, "blocked_by": list(blocked),
-        "why": "gates reach the slowest physically possible relaxation" if bounded else
-               "gates reach a decade below the present window; this narrows but does not close the range"})
-    half = width+1.2*window
-    if width > limits.max_pulse_s:
-        blocked.append(f"pulse {width:.3g} s exceeds {limits.max_pulse_s:.3g} s")
-    half = max(half, width/limits.max_duty)
-    if half > 2*limits.max_window_s:
-        blocked.append(f"duty limit needs a half period of {half:.3g} s")
-    note = "a longer pulse excites the slow modes that a short one suppresses"
-    if coil_tau_s is not None and width < coil_tau_s:
-        note += "; the coil current does not settle within this pulse"
-    out.append({"kind": "longer_pulse", "target_rad_s": float(target), "settings": {
-        "width_s": float(width), "last_gate_s": float(window), "half_period_s": float(half)}, "feasible": not blocked,
-        "blocked_by": blocked, "why": note})
-    f_lo, f_hi = .3*target/(2*np.pi), 2*edge/(2*np.pi)
-    f = np.geomspace(f_lo, max(f_hi, f_lo*3), 6)
-    blocked = [f"needs {f_lo:.3g} Hz, below the {limits.f_min_hz:.3g} Hz limit"] if f_lo < limits.f_min_hz else []
-    useful = [float(q) for q in f if q >= limits.f_min_hz]
-    if blocked and useful and useful[0] > limits.f_min_hz*1.2:
-        useful = [float(limits.f_min_hz)]+useful
-    for kind, why in (("low_frequency_stepped_sine", "measures the real part directly, best signal per tone"),
-                      ("low_frequency_multisine", "measures the real part directly, all tones in one record")):
-        out.append({"kind": kind, "target_rad_s": float(target), "settings": {"frequencies_hz": [float(q) for q in f]},
-                    "feasible": not blocked, "partially_useful": bool(blocked and len(useful) >= 2),
-                    "feasible_frequencies_hz": useful, "blocked_by": list(blocked), "why": why})
+    if slow_side:
+        top = max(r.observable[0] if r.observable else lo, target*3)
+        window, width = 1/target, 0.7/target
+        blocked = [f"window {window:.3g} s exceeds {limits.max_window_s:.3g} s"] if window > limits.max_window_s else []
+        if window > 1.05/lo or "td" not in a.domains:
+            add("extended_window", "gates reach the slowest physically possible relaxation" if a.bounded else
+                "gates reach a decade below the present window; this narrows but does not close the range", target=target,
+                settings={"last_gate_s": float(window), "half_period_s": float(1.2*window)}, blocked=list(blocked))
+        half = max(width+1.2*window, width/limits.max_duty)
+        if width > limits.max_pulse_s:
+            blocked.append(f"pulse {width:.3g} s exceeds {limits.max_pulse_s:.3g} s")
+        if half > 2*limits.max_window_s:
+            blocked.append(f"duty limit needs a half period of {half:.3g} s")
+        note = "a longer pulse excites the slow modes that a short one suppresses"
+        if coil_tau_s is not None and width < coil_tau_s:
+            note += "; the coil current does not settle within this pulse"
+        add("longer_pulse", note, target=target, settings={"width_s": float(width), "last_gate_s": float(max(window, 1/lo)),
+                                                           "half_period_s": float(half)}, blocked=blocked)
+        f_lo = .3*target/(2*np.pi)
+        f = np.geomspace(f_lo, max(2*top/(2*np.pi), 3*f_lo), 6)
+        blocked = [f"needs {f_lo:.3g} Hz, below the {limits.f_min_hz:.3g} Hz limit"] if f_lo < limits.f_min_hz else []
+        useful = [float(q) for q in f if q >= limits.f_min_hz]
+        if blocked and useful and useful[0] > limits.f_min_hz*1.2:
+            useful = [float(limits.f_min_hz)]+useful
+        for kind, why in (("low_frequency_stepped_sine", "measures the real part directly, best signal per tone"),
+                          ("low_frequency_multisine", "measures the real part directly, all tones in one record")):
+            add(kind, why, target=target, settings={"frequencies_hz": [float(q) for q in f]}, blocked=blocked,
+                partially_useful=bool(blocked and len(useful) >= 2), feasible_frequencies_hz=useful)
+    if not complete and a.bounded and b.lower <= hi and not slow_side:
+        add("more_signal", "the present data are too noisy for the stated tolerance: average longer, add poses or raise the "
+            "drive inside its limit")
     for q in out:
         q["fem_likely_slowest_rad_s"] = likely
     return sorted(out, key=lambda q: (not q["feasible"], not q.get("partially_useful", False)))

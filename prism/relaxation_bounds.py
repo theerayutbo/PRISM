@@ -33,6 +33,7 @@ from .conventions import positive
 from .dsrf import eigen_report
 from .fem_reference import FEMSweep
 
+MIN_COVERAGE = 0.9
 KINDS = ("measured", "datasheet", "assumed", "universal")
 # Best room-temperature metal is silver, about 6.3e7 S/m. Not valid for cold or
 # superconducting objects.
@@ -97,6 +98,9 @@ class ObjectPrior:
     notes: tuple = ()
 
     def __post_init__(self):
+        for q in (self.outer_radius_m, self.relative_permeability, self.conductivity_s_m):
+            if q is not None and q.coverage < MIN_COVERAGE:
+                raise ValueError(f"a bound needs intervals with coverage of at least {MIN_COVERAGE}")
         if self.relative_permeability.low < 1:
             raise ValueError("relative permeability below 1 is not supported")
         if self.inner_radius_m is not None and self.inner_radius_m.low > self.outer_radius_m.high:
@@ -144,13 +148,19 @@ def sphere_slowest(radius_m, conductivity_s_m, mu_r=1.0):
 
 @dataclass(frozen=True)
 class RateBounds:
-    """lower_hard uses the pessimistic ends of every interval. The percentiles describe
-    the same lower bound under the stated distributions; they are not a distribution of
-    the true slowest rate, which lies somewhere above the bound."""
+    """lower uses the pessimistic ends of every interval. It is as certain as they are:
+    `confidence` is a lower limit for the chance that all of them hold (union bound over
+    the ends in use). The percentiles describe the same bound under the stated
+    distributions; they are not a distribution of the true slowest rate.
+    dc_max_m3 bounds each principal value of the DC limit M(0); 0 for nonmagnetic objects.
+    """
+    prior: ObjectPrior
     lower_hard: float
     lower_percentiles: dict
     upper_hard: float | None
     amplitude_max_m3: float
+    dc_max_m3: float
+    confidence: float
     assumptions: tuple
     sources: tuple
     weakest_input: str
@@ -158,9 +168,12 @@ class RateBounds:
 
     @property
     def lower(self):
-        """Bound in use: the physics bound, raised only by a qualified FEM case of the
-        very shape that the operator stated."""
-        return max(self.lower_hard, self.fem.get("qualified_shape_lower_rad_s") or 0.0)
+        """The physics bound. FEM cases never change it: see `plausible_slowest`."""
+        return self.lower_hard
+
+    @property
+    def nonmagnetic(self):
+        return self.dc_max_m3 == 0
 
     def plausible_slowest(self):
         """Where the slowest mode may lie, with the basis of each end named."""
@@ -191,23 +204,25 @@ def rate_bounds(prior, *, draws=4000, seed=0):
                          "upper limit of room-temperature metals", "universal", 1.0)
     mu, a = prior.relative_permeability, prior.outer_radius_m
     hard = sphere_slowest(a.high, sigma.high, mu.high)
-    n_mu = np.unique(np.geomspace(mu.low, mu.high, 9))
-    table = np.array([sphere_slowest(1.0, 1.0, m) for m in n_mu])
-    m = np.clip(mu.sample(rng, draws), mu.low*.5, mu.high*2)
-    m = np.maximum(m, 1.0)
-    unit = np.interp(np.log(m), np.log(n_mu), np.log(table)) if len(n_mu) > 1 else np.full(draws, np.log(table[0]))
-    s = np.exp(unit)/(sigma.sample(rng, draws)*a.sample(rng, draws)**2)
+    m = np.maximum(mu.sample(rng, draws), 1.0)
+    if m.max() > m.min()*(1+1e-9):
+        knots = np.geomspace(m.min(), m.max(), 17)
+        unit = np.exp(np.interp(np.log(m), np.log(knots), [np.log(sphere_slowest(1.0, 1.0, k)) for k in knots]))
+    else:
+        unit = np.full(draws, sphere_slowest(1.0, 1.0, float(m[0])))
+    s = unit/(sigma.sample(rng, draws)*a.sample(rng, draws)**2)
     upper = None
     if prior.inner_radius_m is not None and not universal:
         # Fastest possible for the slowest mode: smallest inner sphere, least metal.
         upper = sphere_slowest(prior.inner_radius_m.low, sigma.low, mu.low)
-    amp = 2*np.pi*a.high**3+4*np.pi*a.high**3*(mu.high-1)/(mu.high+2)
+    dc = 4*np.pi*a.high**3*(mu.high-1)/(mu.high+2)
     spread = {"outer radius (squared)": 2*np.log(a.high/a.low), "conductivity": np.log(sigma.high/sigma.low),
               "permeability": np.log(mu.high/mu.low)}
     weakest = "conductivity (not stated, universal limit used)" if universal else max(spread, key=spread.get)
     assume = ["linear isotropic material", "eddy-current (magnetoquasistatic) regime", "constant temperature",
-              f"all metal lies inside a sphere of radius {a.high:.4g} m",
-              f"relative permeability at most {mu.high:.4g}", f"conductivity at most {sigma.high:.4g} S/m"]
+              f"all metal and all magnetic material lies inside a sphere of radius {a.high:.4g} m",
+              f"relative permeability at most {mu.high:.4g} everywhere inside, nonconducting parts included",
+              f"conductivity at most {sigma.high:.4g} S/m"]
     if universal:
         assume.append("not cryogenic and not superconducting")
     if upper is not None:
@@ -216,8 +231,26 @@ def rate_bounds(prior, *, draws=4000, seed=0):
     src = tuple(f"{k}: {q.source} [{q.kind}, coverage {q.coverage:g}]" for k, q in (
         ("outer radius", a), ("permeability", mu), ("conductivity", sigma), ("inner radius", prior.inner_radius_m))
         if q is not None)
-    return RateBounds(float(hard), {f"p{int(p)}": float(np.percentile(s, p)) for p in (5, 50, 95)},
-                      None if upper is None else float(upper), float(amp), tuple(assume)+tuple(prior.notes), src, weakest)
+    # Only the upper end of each interval is used, so half of its missing coverage counts.
+    confidence = max(0.0, 1.0-sum((1-q.coverage)/2 for q in (a, mu, sigma)))
+    return RateBounds(prior, float(hard), {f"p{int(p)}": float(np.percentile(s, p)) for p in (5, 50, 95)},
+                      None if upper is None else float(upper), float(2*np.pi*a.high**3+dc), float(dc), float(confidence),
+                      tuple(assume)+tuple(prior.notes), src, weakest)
+
+
+def checked_bounds(prior):
+    """RateBounds from an ObjectPrior, or a RateBounds that still matches its own prior."""
+    if prior is None:
+        return None
+    if isinstance(prior, ObjectPrior):
+        return rate_bounds(prior)
+    if not isinstance(prior, RateBounds) or not isinstance(prior.prior, ObjectPrior):
+        raise ValueError("object_prior must be an ObjectPrior, or RateBounds made from one")
+    again = rate_bounds(prior.prior)
+    if not (np.isclose(prior.lower_hard, again.lower_hard) and np.isclose(prior.amplitude_max_m3, again.amplitude_max_m3)
+            and np.isclose(prior.dc_max_m3, again.dc_max_m3) and prior.assumptions == again.assumptions):
+        raise ValueError("these bounds do not follow from their own prior")
+    return prior
 
 
 # ---------------------------------------------------------------- FEM reference bank
@@ -283,20 +316,22 @@ def fem_mesh_path(root, case):
     return hits[0] if len(hits) == 1 else None
 
 
-def fem_constraints(prior, sweeps, *, outer_radius_alpha=None, fraction=0.01, fit_uncertainty=0.15):
+def fem_constraints(prior, sweeps, *, outer_radius_alpha=None, fractions=(0.001, 0.01), fit_uncertainty=0.15):
     """Rates of reference objects, scaled to the stated size and conductivity.
 
     Uses zeta ~ 1/(sigma a^2) at fixed shape and permeability, which is exact in the
     eddy-current regime. A case is used only if its outer radius is known (from its mesh)
-    and its permeability lies inside the stated interval. `fit_uncertainty` is the
-    relative uncertainty of reading a slowest rate off a fitted spectrum.
+    and its permeability lies inside the stated interval. The slowest rate is read off the
+    fitted spectrum at two cumulative amplitude fractions; terms below the smaller one are
+    not seen. `fit_uncertainty` is the relative uncertainty of that reading.
 
-    Unqualified cases (no mesh-convergence and domain evidence) are advisory: they show
-    what rates similar objects have, and never replace the physics bound.
+    The result says what rates similar objects have. It constrains what is plausible and
+    orders follow-up measurements. It never excludes anything: an object of another shape
+    or permeability can be slower. "qualified" only means that a sweep carries mesh and
+    domain evidence.
     """
     if prior.conductivity_s_m is None:
         return {"cases": [], "used": 0, "envelope_rad_s": None, "qualified_envelope_rad_s": None,
-                "qualified_shape_lower_rad_s": None,
                 "note": "conductivity not stated: FEM rates cannot be scaled"}
     radii = dict(outer_radius_alpha or {})
     rows = []
@@ -315,28 +350,26 @@ def fem_constraints(prior, sweeps, *, outer_radius_alpha=None, fraction=0.01, fi
             continue
         from .unified import from_fem
         model = from_fem(q).model
-        rate = slowest_significant(model, fraction=fraction)
+        low_rate, rate = (slowest_significant(model, fraction=f) for f in fractions)
         ref_r, ref_s = radii[name]*p["alpha_m"], max(p["conductivity_s_m"])
         k = ref_s*ref_r**2
-        lo, hi = rate*k/(s.high*a.high**2)*(1-fit_uncertainty), rate*k/(s.low*a.low**2)*(1+fit_uncertainty)
+        lo, hi = low_rate*k/(s.high*a.high**2)*(1-fit_uncertainty), rate*k/(s.low*a.low**2)*(1+fit_uncertainty)
         own = sphere_slowest(ref_r, ref_s, max(p["mu_r"]))
         row.update(status="USED", slowest_rad_s=[float(lo), float(hi)], reference_slowest_rad_s=rate,
                    reference_outer_radius_m=float(ref_r), sphere_bound_rad_s=float(own),
-                   ratio_to_sphere_bound=float(rate/own), respects_physics_bound=bool(rate >= own*(1-fit_uncertainty)),
+                   ratio_to_sphere_bound=float(rate/own), slowest_fit_rad_s=low_rate, respects_physics_bound=bool(low_rate >= own*(1-fit_uncertainty)),
                    eigenframe_leakage=float(eigen_report(q.tensors)["worst_row_leakage"]))
     used = [r for r in rows if r["status"] == "USED"]
     qual = [r for r in used if r["qualified"]]
 
     def span(x):
         return None if not x else [min(r["slowest_rad_s"][0] for r in x), max(r["slowest_rad_s"][1] for r in x)]
-    shape = [r["slowest_rad_s"][0] for r in qual if prior.shape == "fem:"+r["case"]]
     return {"cases": rows, "used": len(used), "envelope_rad_s": span(used), "qualified_envelope_rad_s": span(qual),
-            "qualified_shape_lower_rad_s": shape[0] if shape else None, "fraction": fraction, "note": "advisory unless qualified; shapes outside the bank are not covered"}
+            "fractions": list(fractions), "note": "rates of similar objects; never excludes a slower one"}
 
 
 def bounds_with_fem(prior, sweeps, *, outer_radius_alpha=None, **kw):
-    """Physics bounds plus the FEM constraints. The hard bound is never loosened or
-    replaced; a qualified envelope is reported beside it."""
+    """Physics bounds with the FEM rates beside them. The bound itself is unchanged."""
     from dataclasses import replace
     b = rate_bounds(prior)
     return replace(b, fem=fem_constraints(prior, sweeps, outer_radius_alpha=outer_radius_alpha, **kw))

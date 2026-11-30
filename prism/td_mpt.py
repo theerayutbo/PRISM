@@ -323,7 +323,11 @@ def _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade, min_ra
         if min_rate is not None and min_rate > z[0]:
             # A stated lower bound replaces the candidates below it.
             z = np.r_[min_rate, z[z > min_rate*1.02]]
-        return z if rx_pole_hz is None else z[z < 0.5*2*np.pi*rx_pole_hz]
+        z = z if rx_pole_hz is None else z[z < 0.5*2*np.pi*rx_pole_hz]
+        if len(z) < 4:
+            raise ValueError("fewer than four candidate rates between the stated bound and the first gate or the receiver: "
+                             "the object decays too fast for these gates")
+        return z
 
     def weight(q):
         f = np.asarray(factor(q), float)

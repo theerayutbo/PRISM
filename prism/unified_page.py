@@ -118,7 +118,7 @@ function map(d){const host=el('map');host.replaceChildren();const s=mk('svg',{vi
   mk('rect',{x:-2.5,y:-2.5,width:5,height:5,fill:'none',stroke:'var(--ink2)'},s);
   el('maplegend').textContent=(d.coverage?`Direction coverage ${num(d.coverage.direction)} · ${d.poses} poses · span ${d.coverage.span_mm.map(v=>Math.round(v)).join(' × ')} mm. `:'')+'Dot: accepted. Cross: recommended. Square: object. Rings 15 mm.'}
 const LABEL={poses:'Poses',rank:'Rank',condition:'Condition',residual:'Fit residual',holdout:'Holdout residual',uncertainty:'Uncertainty',stability:'Stability',coverage:'Coverage',identifiability:'Identifiability',signal:'Signal warnings'};
-const idtext=v=>v==null?'not assessed':typeof v==='string'?v:'absolute: '+(v.absolute_real||'–').replaceAll('_',' ');
+const idtext=v=>v==null?'not assessed':typeof v==='string'?v:'absolute: '+(v.absolute||'–').replaceAll('_',' ');
 const rate=v=>num(v)+' rad/s';
 function ranges(q){const host=el('ranges');host.replaceChildren();const u=el('idreasons');u.replaceChildren();
   if(!q){el('idnote').textContent='';const d=document.createElement('div');d.className='empty';d.textContent='Not assessed yet';host.append(d);return}
@@ -141,7 +141,7 @@ function ranges(q){const host=el('ranges');host.replaceChildren();const u=el('id
   add('Possible but unobservable, slow side (hatched): '+(sl?(sl[0]>0?rate(sl[0]):'no lower limit')+' to '+rate(sl[1]):'none'));
   add('Unobservable, fast side (hatched): above '+(fa?rate(fa[0]):'–'));
   add('Excluded by the stated object (outline): '+(ex?'below '+rate(ex):'nothing, no valid object prior'));
-  const pb=q.physics_bound;if(pb){add(`Slowest mode bound ${rate(pb.lower_hard)}; 5 to 95 % ${num(pb.lower_percentiles.p5)} to ${rate(pb.lower_percentiles.p95)}; weakest input: ${pb.weakest_input}`);
+  const pb=q.physics_bound;if(pb){add(`Slowest mode bound ${rate(pb.lower_hard)}; 5 to 95 % ${num(pb.lower_percentiles.p5)} to ${rate(pb.lower_percentiles.p95)}; holds with at least ${num(100*pb.confidence)} % if the statement is right; weakest input: ${pb.weakest_input}`);
     const f=pb.plausible_slowest;if(f&&f.fem_rad_s)add(`Slowest rates of similar FEM objects (${f.fem_status}): ${num(f.fem_rad_s[0])} to ${rate(f.fem_rad_s[1])}`)}
   for(const t of q.reasons)add(t);for(const f of(q.validator?q.validator.flags:[]))add('Validator: '+f.replaceAll('_',' ').toLowerCase())}
 function recs(d){const u=el('recs'),q=(d.panels||{}).identifiability;u.replaceChildren();const list=d.followups||(q?q.recommendations:[]);
@@ -165,17 +165,17 @@ function render(d){const q=d.sufficiency,real=d.mode==='mock'&&d.synthetic_only=
   if(r){row(n,'Waveform',r.waveform);row(n,'Pose x, y, z',r.position_m.map(v=>(v*1e3).toFixed(0)).join(', ')+' mm');row(n,'Information gain',num(r.information_gain_nats)+' nats');row(n,'Acquisition',num(r.time_s)+' s')}else row(n,'Decision',d.decision.action.replaceAll('_',' ').toLowerCase());
   row(n,'In use',d.active_waveform||'–');if(d.plan){row(n,'Model-predicted error',num(100*d.plan.expected_relative_error)+' %');row(n,'Excitation so far',num(d.plan.time_s)+' s, '+num(d.plan.energy_j)+' J')}
   row(n,'Control','advisory only');map(d);
-  const P=d.panels||{},ser=(x,ys,ex={})=>ys.map((y,i)=>({name:'Principal '+(i+1),x,y,color:C[i],...ex}));
+  const P=d.panels||{},ser=(x,ys,ex={},st)=>ys.map((y,i)=>({name:'Principal '+(i+1)+(st&&st[i]!=='identified'?' ('+st[i]+')':''),x,y,color:C[i],...ex}));
   chart('tx',{title:'TX current',series:P.tx?[{name:'TX current',x:P.tx.t,y:P.tx.y,color:C[0]}]:[],xlabel:'time (ms)',ylabel:'mA',xunit:'ms',yunit:'mA'});
   chart('rx',{title:'RX voltage',series:P.rx?[{name:'RX voltage',x:P.rx.t,y:P.rx.y,color:C[0]}]:[],xlabel:'time (ms)',ylabel:'µV',xunit:'ms',yunit:'µV'});
   const S=P.spectrum,sp=(id,key,unit)=>chart(id,{title:key,series:S?[{name:unit,x:S.x,y:S[key],color:C[0]}]:[],xlog:1,ylog:1,stems:S&&S.lines,floor:1e-4,xlabel:'frequency (Hz)',ylabel:unit,xunit:'Hz',yunit:unit});
   sp('specI','current_a','A');sp('specV','rx_v','V');
   const M=P.mpt,F=P.reference;el('mptnote').textContent=P.mpt_refused?'Not shown: '+P.mpt_refused:M?(F?`${F.label}, dashed. Median difference ${num(100*F.median_relative_error)} %`:'')+(M.common_frame_supported?'':' Axes rotate with frequency.')+(P.result.assumption?' Assumes '+P.result.assumption+'.':'')+(M.interval_half_width_pct!=null?' Interval with every allowed relaxation: up to ± '+num(M.interval_half_width_pct)+' %.':''):'';
-  for(const[id,k]of[['re','re'],['im','im']])chart(id,{title:'MPT '+k,series:M?[...ser(M.x,M[k]).map(s=>({...s,band:M.std})),...(F?ser(M.x,F[k],{dash:1}).map((s,i)=>({...s,name:'Ref '+(i+1)})):[]),...(M.points_x.length?M['points_'+k].map((y,i)=>({name:'Point '+(i+1),x:M.points_x,y,color:C[i],dots:1})):[])]:[],xlog:1,xlabel:'frequency (Hz)',ylabel:'cm³',xunit:'Hz',yunit:'cm³',empty:P.mpt_refused?'Not identified by these data':undefined});
+  for(const[id,k]of[['re','re'],['im','im']])chart(id,{title:'MPT '+k,series:M?[...ser(M.x,M[k],{},M.axis_status).map(s=>({...s,band:M.std})),...(F?ser(M.x,F[k],{dash:1}).map((s,i)=>({...s,name:'Ref '+(i+1)})):[]),...(M.points_x.length?M['points_'+k].map((y,i)=>({name:'Point '+(i+1),x:M.points_x,y,color:C[i],dots:1})):[])]:[],xlog:1,xlabel:'frequency (Hz)',ylabel:'cm³',xunit:'Hz',yunit:'cm³',empty:P.mpt_refused?'Not identified by these data':undefined});
   const D=P.decay;const I=P.identifiability,tb=I&&I.bands_rad_s.step_decay;el('decaynote').textContent=D?(D.measured?'Reconstructed from pulse gates, step-off equivalent.':'Predicted from the measured spectrum, step-off equivalent.')+(I?(tb?` Identified from ${num(1e6*tb[0])} to ${num(1e6*tb[1])} µs; a conditional estimate elsewhere.`:' Not identified at any time; a conditional estimate.'):''):'';
   chart('decay',{title:'Decay',series:D?ser(D.x,D.y):[],xlog:1,ylog:1,floor:1e-4,xlabel:'time after turn-off (µs)',ylabel:'cm³/s',xunit:'µs',yunit:'cm³/s'});
   const Z=P.dsrf;el('dsrfnote').textContent=Z?Z.note:'';const zs=Z?Z.zeta.map((z,i)=>({z,a:Z.amplitude[i],ok:!Z.status||Z.status[i]==='observable'})):[],zp=(k,n,c)=>({name:n,x:zs.filter(q=>q.ok===k).map(q=>q.z),y:zs.filter(q=>q.ok===k).map(q=>q.a),color:c});
-  chart('dsrf',{title:'DSRF',series:Z?[zp(true,'Observable',C[0]),zp(false,'Not reconstructed',"var(--ink2)")]:[],xlog:1,stems:1,zero:1,xlabel:'relaxation rate (rad/s)',ylabel:'cm³',xunit:'rad/s',yunit:'cm³'});
+  chart('dsrf',{title:'DSRF',series:Z?[zp(true,'In the observable range',C[0]),zp(false,'Outside it, not a measurement',"var(--ink2)")]:[],xlog:1,stems:1,zero:1,xlabel:'relaxation rate (rad/s)',ylabel:'cm³',xunit:'rad/s',yunit:'cm³'});
   ranges(P.identifiability);recs(d);
   const U=P.uncertainty;el('uncnote').textContent='Relative to tensor norm'+(U?'. Covers '+U.covers:'');chart('unc',{title:'Uncertainty',series:U?[{name:'Relative std',x:U.x,y:U.relative_pct,color:C[0]}]:[],xlog:1,zero:1,xlabel:U&&U.axis==='us'?'time (µs)':'frequency (Hz)',ylabel:'%',xunit:U&&U.axis==='us'?'µs':'Hz',yunit:'%'})}
 let busy=false,last='';async function tick(){if(busy)return;busy=true;try{const r=await fetch('/unified/state',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(!r.ok)throw 0;const t=await r.text();if(t!==last){last=t;render(JSON.parse(t))}}catch(e){last='';el('lamp').className='lamp bad';el('status').textContent='Connection unavailable';el('why').textContent='The last result is no longer current.'}finally{busy=false}}

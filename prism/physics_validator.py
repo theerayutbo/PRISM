@@ -119,6 +119,13 @@ RELAXATION_FLAGS = {
     "UNBOUNDED_SLOW_RELAXATION": "pulse data without a physics bound: slower relaxations cannot be excluded",
     "PRIOR_CONTRADICTED": "the data need relaxations slower or larger than the stated object allows",
     "UNOBSERVABLE_SLOW_RANGE": "physically possible relaxations would not have been seen",
+    "DATA_SETS_CONTRADICT": "jointly assessed data sets cannot come from one object",
+    "RELAXATION_MODEL_MISFIT": "the relaxation model does not describe the data",
+    "DC_LIMIT_ASSUMED": "the DC limit is an assumption that the stated object does not imply",
+    "DC_LIMIT_CONTRADICTED": "the spectrum does not allow the assumed DC limit",
+    "PART_OF_BAND_IDENTIFIED": "the absolute spectrum is identified in part of the band only",
+    "AXIS_NOT_IDENTIFIED": "at least one principal value is not identified against its own size",
+    "STEP_DECAY_CONDITIONAL": "the step-off decay is conditional at some times",
     "SLOWEST_MODE_UNSEEN": "the slowest mode of the stated object lies below the observable range",
     "ABSOLUTE_SPECTRUM_UNIDENTIFIED": "the absolute spectrum is not identified in any part of the band",
     "AMPLITUDE_ABOVE_BOUND": "a fitted principal amplitude exceeds that of the enclosing sphere",
@@ -127,8 +134,30 @@ RELAXATION_FLAGS = {
     "FEM_BANK_BELOW_BOUND": "a reference object relaxes slower than its own enclosing sphere: check geometry or sweep",
     "FEM_BANK_DISAGREES": "the FEM bank and the stated inner sphere do not overlap",
 }
-RELAXATION_BLOCKING = {"IDENTIFIABILITY_NOT_ASSESSED", "UNBOUNDED_SLOW_RELAXATION", "PRIOR_CONTRADICTED",
+RELAXATION_BLOCKING = {"IDENTIFIABILITY_NOT_ASSESSED", "DATA_SETS_CONTRADICT", "RELAXATION_MODEL_MISFIT",
+                       "DC_LIMIT_CONTRADICTED", "UNBOUNDED_SLOW_RELAXATION", "PRIOR_CONTRADICTED",
                        "ABSOLUTE_SPECTRUM_UNIDENTIFIED", "AMPLITUDE_ABOVE_BOUND", "TERMS_OUTSIDE_PHYSICS"}
+
+
+def _dc_fits(result):
+    """Whether an assumed DC limit lies inside what the spectrum itself allows."""
+    from .identifiability import fit_profile
+    if result.evidence is None:
+        return True
+    q=result.quality["identifiability"]
+    u=np.asarray(q["frame"])
+    low=q["ranges"]["excluded_slow_below"] or q["window"][0]/1000
+    for i,k in enumerate(("p1","p2","p3")):
+        d=result.evidence[k]
+        if not d.offset.shape[1]:
+            continue
+        p=fit_profile(d,low_rate=low,delta_chi2=9.0)
+        lo,_,hi=p.functional(np.zeros(p.k),offset=1.0)
+        want=float(u[:,i]@result.dc_limit@u[:,i])
+        slack=.03*d.scale
+        if want<lo-slack or want>hi+slack:
+            return False
+    return True
 
 
 def validate_relaxation(result,*,amplitude_margin=0.05,significant=0.02):
@@ -142,13 +171,30 @@ def validate_relaxation(result,*,amplitude_margin=0.05,significant=0.02):
     if q is None:
         return {"passed":False,"flags":["IDENTIFIABILITY_NOT_ASSESSED"],"blocking":["IDENTIFIABILITY_NOT_ASSESSED"],
                 "meaning":{"IDENTIFIABILITY_NOT_ASSESSED":RELAXATION_FLAGS["IDENTIFIABILITY_NOT_ASSESSED"]},
-                "ranges":None,"recommendations":[],"physical_accuracy_validated":False}
+                "reason":result.quality.get("identifiability_error"),"ranges":None,"recommendations":[],"physical_accuracy_validated":False}
     r,b=q["ranges"],q["bounds"]
     flags=[]
     if result.domain=="td" and r["excluded_slow_below"] is None:
         flags.append("UNBOUNDED_SLOW_RELAXATION")
-    if q["prior_test"].get("contradicted"):
+    tests=q.get("tests") or {}
+    if (tests.get("prior") or {}).get("contradicted"):
         flags.append("PRIOR_CONTRADICTED")
+    if (tests.get("consistency") or {}).get("inconsistent"):
+        flags.append("DATA_SETS_CONTRADICT")
+    if (result.quality.get("relaxation") or {"ok":True}).get("ok") is not True:
+        flags.append("RELAXATION_MODEL_MISFIT")
+    nonmagnetic=b is not None and b["dc_max_m3"]==0
+    if result.dc_limit is not None and not nonmagnetic:
+        flags.append("DC_LIMIT_ASSUMED")
+    if result.domain=="fd" and result.dc_limit is not None and not _dc_fits(result):
+        flags.append("DC_LIMIT_CONTRADICTED")
+    if q["status"].get("absolute")!="identified" and result.quality.get("absolute_identified"):
+        flags.append("PART_OF_BAND_IDENTIFIED")
+    if any(v.get(k,"identified")!="identified" for v in (q.get("principal") or {}).values()
+           for k in ("absolute_real","imaginary")):
+        flags.append("AXIS_NOT_IDENTIFIED")
+    if q["status"].get("step_decay") not in (None,"identified"):
+        flags.append("STEP_DECAY_CONDITIONAL")
     if r["unobservable_slow"] is not None:
         flags.append("UNOBSERVABLE_SLOW_RANGE")
     if b is not None and b["upper_hard"] is not None and r["observable"] is not None and b["upper_hard"]<r["observable"][0]:
@@ -160,7 +206,8 @@ def validate_relaxation(result,*,amplitude_margin=0.05,significant=0.02):
         z=np.asarray(result.model.zeta)
         size=np.linalg.norm(c,axis=(1,2))
         total=max(float(size.sum()),1e-300)
-        if b is not None:
+        # Without a bound in force the sum over a grid fit means little on the slow side.
+        if b is not None and r["excluded_slow_below"] is not None:
             top=float(np.linalg.eigvalsh(c.sum(0))[-1])
             # Noise and scale errors are allowed for by the margin and the stated std.
             if result.domain=="fd" and result.component_std is not None:

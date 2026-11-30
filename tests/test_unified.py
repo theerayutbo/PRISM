@@ -87,7 +87,8 @@ def test_json_roundtrip_is_exact_and_refuses_over_claims(results):
         assert np.array_equal(back.tensors, r.tensors) and np.array_equal(back.axis, r.axis)
         assert np.allclose(back.model.C, r.model.C)
         flags = data["dsrf"]["term_status"]
-        assert len(flags) == len(r.model.zeta) and data["dsrf"]["reconstructed"] == [f == "observable" for f in flags]
+        assert len(flags) == len(r.model.zeta) and not any(data["dsrf"]["individually_identified"])
+        assert len(data["axis_status"]) == len(r.axis)
     with pytest.raises(ValueError):
         MPTResult.from_json(dict(data, physical_accuracy_validated=True))
     with pytest.raises(ValueError):
@@ -144,7 +145,7 @@ def test_measured_current_replaces_supplied_pulse(results):
     scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=32, seed=3)
     meas = Excitation("TD-MPT", dict(ex.design, current="measured"))
     r = process(scan, meas, INVERSE, position_m=POS, dc_limit=0, saturation_v=.99)
-    c = compare(r, results["TD-MPT"], domain="td")
+    c = compare(r, results["TD-MPT"], domain="td", identified_only=False)
     assert r.calibration["current"] == "measured" and c["median_relative_tensor_error"] < .02
 
 
@@ -256,18 +257,20 @@ def test_prior_makes_the_spectrum_identifiable_and_a_wrong_one_is_refused(result
     r = results["TD-MPT"]
     f = np.geomspace(3e3, 1.4e4, 4)
     q = r.quality["identifiability"]
-    assert r.quality["absolute_identified"] and not q["prior_test"]["contradicted"]
+    assert r.quality["absolute_identified"] and not q["tests"]["prior"]["contradicted"]
     assert "no relaxation slower" in r.quality["assumption"] and "calliper" in " ".join(q["bounds"]["sources"])
     from prism.unified import converted_std
     assert np.all(converted_std(r, f, domain="fd")[:, 0] > 0)
     # An object stated half as large as it is: the data say no, and the bound is dropped.
     wrong = run("TD-MPT", object_prior=sphere_prior(.004, 2e7))
-    assert wrong.quality["identifiability"]["prior_test"]["contradicted"] and not wrong.quality["absolute_identified"]
+    assert wrong.quality["identifiability"]["tests"]["prior"]["contradicted"] and not wrong.quality["absolute_identified"]
     assert wrong.quality["identifiability"]["ranges"]["excluded_slow_below"] is None
     with pytest.raises(ValueError, match="contradict"):
         to_fd(wrong, f)
     # Its decay is fitted without the refuted bound.
-    assert compare(wrong, run("TD-MPT"), domain="td")["median_relative_tensor_error"] < .02
+    assert np.allclose(wrong.tensors, run("TD-MPT").tensors, rtol=.05, atol=1e-3*np.abs(wrong.tensors).max())
+    with pytest.raises(ValueError, match="identified at too few"):
+        compare(wrong, run("TD-MPT"), domain="td")
     ex = excitations()["TD-MPT"]
     with pytest.raises(ValueError, match="slowest_rate_rad_s was removed"):
         process([1], Excitation("TD-MPT", dict(ex.design, slowest_rate_rad_s=5000.)), INVERSE, position_m=POS, dc_limit=0)
@@ -280,14 +283,129 @@ def test_low_frequency_followup_resolves_what_the_pulse_cannot():
     ms = run("MS-MPT", obj=SLOW, dc_limit=None)
     a, rec = combined_assessment([td, ms], omega=2*np.pi*np.geomspace(2.2e3, 1.4e4, 4))
     ref = sphere_spectrum(2*np.pi*np.geomspace(2.2e3, 1.4e4, 4), .014, 5.8e7).real
-    assert a.status["absolute_real"] == "identified"
-    assert np.max(abs(a.curves["xx"]["real"].best/ref-1)) < .05
+    assert a.status["absolute"] == "identified" and not a.tests["consistency"]["inconsistent"]
+    assert np.max(abs(a.curves["p1"]["real"].best/ref-1)) < .05
     # Slower terms stay unobserved and are still listed; the DC limit is not claimed.
     assert a.ranges.unobservable_slow[0] == 0 and any(x["kind"] == "object_prior" for x in rec)
     with pytest.raises(ValueError, match="two results"):
         combined_assessment([td])
     with pytest.raises(ValueError, match="frame"):
         combined_assessment([td, replace(ms, frame_id="object")])
+    with pytest.raises(ValueError, match="twice"):
+        combined_assessment([ms, replace(ms)])
+    # A pulse of another object: the sets contradict each other and nothing is identified.
+    other = run("TD-MPT", obj=isotropic(lambda w: sphere_spectrum(w, .007, 3e7)))
+    b, rec = combined_assessment([other, ms])
+    assert b.tests["consistency"]["inconsistent"] and b.bands["absolute"] is None
+    assert any(x["kind"] == "repeat_on_one_object" for x in rec)
+
+
+# ------------------------------------------------------------ second review regressions
+
+def magnetic(a, s, mu):
+    z, c, _ = sphere_relaxations(a, s, mu, 1500)
+    dc = 4*np.pi*a**3*(mu-1)/(mu+2)
+    return lambda w: (dc-((1j*w[:, None]/z)/(1+1j*w[:, None]/z)*c).sum(1))[:, None, None]*np.eye(3)
+
+
+def test_magnetic_object_with_an_assumed_dc_limit_is_not_identified_by_a_pulse():
+    from prism.physics_validator import validate_relaxation
+    from prism.relaxation_bounds import Quantity
+    honest = replace(sphere_prior(.007, 1e7), relative_permeability=Quantity(2., 4., "grade", "assumed", 1.))
+    r = run("TD-MPT", obj=magnetic(.007, 1e7, 3.), object_prior=honest)
+    assert not r.quality["absolute_identified"] and not validate_relaxation(r)["passed"]
+    assert any("magnetic" in x for x in r.quality["identifiability"]["reasons"])
+    assert not json.loads(dumps(r))["dsrf"]["dc_limit_identified"]
+    # The same object stated nonmagnetic is refuted, by the pulse and by the spectrum.
+    for m in ("TD-MPT", "MS-MPT"):
+        w = run(m, obj=magnetic(.007, 1e7, 3.), object_prior=sphere_prior(.007, 1e7))
+        assert w.quality["identifiability"]["tests"]["prior"]["contradicted"] and not validate_relaxation(w)["passed"]
+
+
+def test_assumed_dc_limit_must_agree_with_the_stated_object_and_with_the_spectrum():
+    from prism.physics_validator import validate_relaxation
+    for bad in (np.eye(3)*1e-4, np.eye(3)*1e-9):
+        with pytest.raises(ValueError, match="nonmagnetic"):
+            run("TD-MPT", obj=SLOW, object_prior=sphere_prior(.014, 5.8e7), dc_limit=bad)
+    from prism.relaxation_bounds import Quantity
+    mag = replace(sphere_prior(.007, 1e7), relative_permeability=Quantity(2., 4., "grade", "assumed", 1.))
+    with pytest.raises(ValueError, match="impossible"):
+        run("TD-MPT", obj=SLOW, object_prior=mag, dc_limit=np.eye(3)*1e-4)
+    # No prior: the spectrum itself refuses a zero DC limit.
+    r = run("MS-MPT", obj=magnetic(.007, 1e7, 3.), dc_limit=0)
+    assert "DC_LIMIT_CONTRADICTED" in validate_relaxation(r)["blocking"]
+    assert "DC_LIMIT_CONTRADICTED" not in validate_relaxation(run("MS-MPT", dc_limit=0))["blocking"]
+
+
+@pytest.mark.parametrize("a,s,pa,ps", [(.009, 5.8e7, .009, 2.0e7), (.007, 5.8e7, .007, 2.9e7), (.007, 5.8e7, .0063, 3.5e7)])
+def test_priors_with_a_wrong_conductivity_are_refuted_in_some_direction(a, s, pa, ps):
+    from prism.physics_validator import validate_relaxation
+    r = run("TD-MPT", obj=isotropic(lambda w: sphere_spectrum(w, a, s)), object_prior=sphere_prior(pa, ps))
+    assert r.quality["identifiability"]["tests"]["prior"]["contradicted"] and not r.quality["absolute_identified"]
+    assert not validate_relaxation(r)["passed"]
+
+
+def test_stripped_or_borrowed_records_lose_their_verdict(results):
+    data = json.loads(dumps(results["TD-MPT"]))
+    data["dsrf"] = data["draws"] = None
+    q = MPTResult.from_json(data).quality
+    assert q["absolute_identified"] is False and q["absolute_band_rad_s"] is None and q["identifiability"] is None
+    slow = json.loads(dumps(run("TD-MPT", obj=SLOW)))
+    slow["quality"] = json.loads(dumps(results["TD-MPT"]))["quality"]
+    assert MPTResult.from_json(slow).quality["absolute_identified"] is False
+
+
+def test_step_decay_is_masked_where_nobody_has_seen_the_slow_part(results):
+    t = np.geomspace(1e-5, 5e-4, 8)
+    r = run("TD-MPT", obj=SLOW)
+    assert not to_td(r, t)[1].any() and set(json.loads(dumps(r))["axis_status"]) == {"conditional"}
+    good = results["TD-MPT"]
+    ok = to_td(good, t)[1]
+    assert ok.any() and good.quality["step_band_s"] is not None
+
+
+def test_verdict_does_not_depend_on_the_frame():
+    from prism.analytic import ClosedFormObject
+    axes = (.008, .0056, .0034)
+    out = []
+    for rot in (np.eye(3), Rotation.from_euler("zyx", [40, 25, -30], degrees=True).as_matrix()):
+        obj = ClosedFormObject(((axes, 2e7, rot),))
+        r = run("TD-MPT", obj=obj.fd, object_prior=sphere_prior(.0085, 2e7))
+        q = r.quality["identifiability"]
+        out.append((r.quality["absolute_identified"], sorted(v["absolute_real"] for v in q["principal"].values())))
+        turned = rotate_result(r, rot.T, "object")
+        assert turned.quality["absolute_band_rad_s"] == r.quality["absolute_band_rad_s"]
+        assert np.allclose(turned.quality["identifiability"]["frame"], rot.T@np.asarray(q["frame"]))
+        with pytest.raises(ValueError, match="no data"):
+            to_fd_interval(turned, np.array([5e3]))
+    assert out[0][0] == out[1][0]
+
+
+def test_absolute_spectrum_needs_the_imaginary_part_too():
+    r = run("TD-MPT", obj=isotropic(lambda w: sphere_spectrum(w, .004, 8e6)), object_prior=sphere_prior(.004, 8e6))
+    q = r.quality["identifiability"]
+    b = q["bands"]
+    if r.quality["absolute_identified"]:
+        assert b["imaginary"] is not None and b["absolute"][0] >= b["imaginary"][0]*(1-1e-9)
+    else:
+        assert b["absolute"] is None and q["recommendations"]
+
+
+@pytest.mark.parametrize("a", [.002, .0012, .0005])
+def test_tiny_objects_end_in_a_clear_refusal(a):
+    try:
+        r = run("TD-MPT", obj=isotropic(lambda w: sphere_spectrum(w, a, 1e7)), object_prior=sphere_prior(a, 1e7))
+    except ValueError as exc:
+        assert "fewer than four" in str(exc) or "faster than these gates" in str(exc)
+    else:
+        assert not r.quality["absolute_identified"]
+
+
+def test_skipped_assessment_identifies_nothing():
+    from prism.physics_validator import validate_relaxation
+    r = run("TD-MPT", object_prior=PRIOR, identifiability=False)
+    assert not r.quality["absolute_identified"] and r.quality["identifiability"] is None
+    assert validate_relaxation(r)["blocking"] == ["IDENTIFIABILITY_NOT_ASSESSED"]
 
 
 def test_noisy_pose_keeps_its_low_weight():

@@ -498,8 +498,11 @@ def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, bounds=None, tole
     else:
         # Without a stated noise level, 1e-6 of the peak stands for rounding.
         s = 1e-6*np.max(np.abs(y)) if sigma is None else sigma
-        d = decay_block(t, y, s, weight=kw.get("weight"), edges=kw.get("edges"),
-                        dc_limit=0.0 if kw.get("dc_limit") is None else kw["dc_limit"])
+        dc = kw.get("dc_limit")
+        if dc is not None and not 0 <= dc <= bounds.dc_max_m3:
+            raise ValueError("dc_limit is impossible for the stated object")
+        d = decay_block(t, y, s, weight=kw.get("weight"), edges=kw.get("edges"), dc_limit=dc,
+                        dc_range=(0.0, bounds.dc_max_m3))
         if prior_test(d, bounds)["contradicted"]:
             limits.append("the real part at all frequencies: the data contradict the stated bound")
         else:

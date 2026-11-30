@@ -37,7 +37,7 @@ from .pulse import clamped_pulse_current
 from .relaxation_bounds import NONMAGNETIC, ObjectPrior, Quantity
 from .simulate import Bench, Front, isotropic, perturb_poses, scan_poses
 from .stepped_sine import Tone
-from .unified import (DIAGONAL, Excitation, METHODS, MPTResult, acquisition_time, combined_assessment, compare, from_fem,
+from .unified import (DIAGONAL, PRINCIPAL, Excitation, METHODS, MPTResult, acquisition_time, combined_assessment, compare, from_fem,
                       ideal_calibration, process, rotate_result, simulate_scan, to_fd, to_fd_interval, to_td)
 
 FS = 125e6/128
@@ -106,11 +106,11 @@ STATED = {"analytic_sphere": (.007, 3e7), "synthetic_anisotropic": (.008, 2e7), 
           "slow_copper_sphere": (.014, 5.8e7), "fem_dualbar": (.00985, 1.25e7)}
 
 
-def object_prior(name, *, size_scale=1.0, conductivity=True):
+def object_prior(name, *, size_scale=1.0, conductivity=True, conductivity_scale=1.0):
     """Prior with 5 percent size and 10 percent conductivity uncertainty, nonmagnetic."""
     a, s = STATED[name]
     return ObjectPrior(Quantity.around(a*size_scale, .05, "calliper, synthetic"), NONMAGNETIC,
-                       Quantity.around(s, .10, "eddy-current meter, synthetic") if conductivity else None,
+                       Quantity.around(s*conductivity_scale, .10, "eddy-current meter, synthetic") if conductivity else None,
                        shape=name)
 
 
@@ -178,6 +178,7 @@ SCENARIOS = {
     "td_object_prior_matched_model": {"prior": {}, "inverse": "forward", "only": "TD-MPT"},
     "td_prior_size_only": {"prior": {"conductivity": False}, "only": "TD-MPT"},
     "td_prior_half_size": {"prior": {"size_scale": .5}, "only": "TD-MPT"},
+    "td_prior_conductivity_third": {"prior": {"conductivity_scale": .35}, "only": "TD-MPT"},
     "td_unmodelled_rx_coil": {"bench": {"td_rx_coil": True}, "only": "TD-MPT"},
     "rank_deficient_line_scan": {"poses": "line", "expect": "refusal"},
 }
@@ -236,7 +237,7 @@ def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0, name="
     out = {"condition": float(np.max(np.asarray(r.quality["condition"], float))),
            "acquisition_s": acquisition_time(ex, periods, sample_rate_hz=bench.front.sample_rate_hz),
            "compute_s": compute, "energy_j": energy_j(scan)}
-    own = compare(r, reference(obj, r.domain, r.axis), domain=r.domain)
+    own = compare(r, reference(obj, r.domain, r.axis), domain=r.domain, identified_only=False)
     out["native_tensor_error"] = own["median_relative_tensor_error"]
     out["native_eigen_nrmse_pct"] = float(np.max(own["eigenvalue_nrmse_percent"]))
     refused = []
@@ -301,7 +302,15 @@ def identifiability(r, obj):
                     (np.linalg.norm(m-full, axis=(1, 2))/np.linalg.norm(full, axis=(1, 2)))[ok]))
         except ValueError:
             extra["identified_fd_fraction"] = 0.0
-    return {**extra, "absolute_status": q["status"].get("absolute_real"), "prior_contradicted": bool(q["prior_test"].get("contradicted")),
+    if r.domain == "td":
+        t = r.axis
+        _, known = to_td(r, t)
+        extra["identified_decay_fraction"] = float(known.mean())
+        if known.any():
+            m = obj.td(t)
+            e = np.linalg.norm(r.tensors-m, axis=(1, 2))/np.linalg.norm(m, axis=(1, 2))
+            extra["identified_decay_error"] = float(np.median(e[known]))
+    return {**extra, "absolute_status": q["status"].get("absolute"), "prior_contradicted": bool((q["tests"].get("prior") or {}).get("contradicted")),
             "observable_low_rad_s": None if rg["observable"] is None else rg["observable"][0],
             "unobservable_slow": rg["unobservable_slow"], "interval_covers_truth": float(np.mean(inside)),
             "interval_relative_half_width": float(np.median(width)) if np.isfinite(width).all() else None}
@@ -332,11 +341,15 @@ def followup_case(obj, name, *, seed=0, n_poses=14):
         a, _ = combined_assessment([td, ms], object_prior=prior, omega=w)
         ref = obj(w)
         cov, err = [], []
-        for i, k in enumerate(DIAGONAL):
-            c = a.curves[k]["real"]
-            cov += list((c.low <= ref[:, i, i].real) & (ref[:, i, i].real <= c.high))
-            err += list(np.abs(c.best-ref[:, i, i].real)/np.abs(ref[:, i, i]))
-        out[tag] = {"status": a.status.get("absolute_real"), "band_rad_s": a.bands.get("absolute_real"),
+        u = np.asarray(max((td, ms), key=lambda r: np.median(np.linalg.norm(r.raw.tensors, axis=(1, 2))
+                                                             / np.linalg.norm(r.raw.std, axis=1)))
+                       .quality["identifiability"]["frame"])
+        for i, k in enumerate(PRINCIPAL):
+            c, v = a.curves[k]["real"], np.einsum("a,kab,b->k", u[:, i], ref, u[:, i])
+            cov += list((c.low <= v.real) & (v.real <= c.high))
+            err += list(np.abs(c.best-v.real)/np.abs(v))
+        out[tag] = {"status": a.status.get("absolute"), "band_rad_s": a.bands.get("absolute"),
+                    "consistent": not a.tests["consistency"]["inconsistent"],
                     "observable_rad_s": a.ranges.observable, "unobservable_slow": a.ranges.unobservable_slow,
                     "median_real_error": float(np.median(err)), "interval_covers_truth": float(np.mean(cov))}
     return out
@@ -354,14 +367,21 @@ def reference(obj, domain, ax):
 
 
 def resample(r, domain, ax):
-    """Re-express a result on the evaluation axis through its own relaxation model."""
+    """Re-express a result on the evaluation axis through its own relaxation model.
+
+    For evaluation only: a decay is evaluated wherever the band reaches, also where it is
+    conditional. What a result claims as identified is reported by `identifiability`.
+    """
     m, ok = to_fd(r, ax) if domain == "fd" else to_td(r, ax)
+    lo, hi = r.band
+    if domain == "td":
+        ok = (ax >= 1/hi*(1-1e-9)) & (ax <= 1/lo*(1+1e-9))
     if not ok.all():
-        lo, hi = r.band
         band = r.quality.get("absolute_band_rad_s") if domain == "fd" and r.domain == "td" else None
         raise ValueError(f"evaluation axis outside the supported band {lo:.4g} to {hi:.4g} rad/s"
                          + ("" if band is None else f" (identified {band[0]:.4g} to {band[1]:.4g})"))
-    return MPTResult(r.method, domain, ax, m, None, r.frame_id, model=r.model, dc_limit=r.dc_limit)
+    return MPTResult("REF-MPT", domain, ax, m, None, r.frame_id, model=r.model, dc_limit=r.dc_limit,
+                     provenance={"synthetic": True, "resampled_from": r.method})
 
 
 def repeatability(rows):
@@ -379,7 +399,7 @@ NUMERIC = ("fd_tensor_error", "td_tensor_error", "native_tensor_error", "fd_eige
            "native_eigen_nrmse_pct", "condition", "stated_relative_std", "error_over_stated_std", "acquisition_s",
            "compute_s", "energy_j", "position_error_mm", "max_normalized_rms",
            "fd_imag_error", "interval_covers_truth", "interval_relative_half_width", "observable_low_rad_s",
-           "identified_fd_fraction", "identified_fd_error")
+           "identified_fd_fraction", "identified_fd_error", "identified_decay_fraction", "identified_decay_error")
 
 
 def summarise(rows):
@@ -483,10 +503,12 @@ def run_case_features(method, obj, *, seed, n_poses, noise):
             ex.design.frequency_hz if method == "MS-MPT" else ex.analysis_hz)
         cal = ideal_calibration(bench, f)
     try:
-        r = process(scan, ex, INVERSE, calibration=cal, dc_limit=0, saturation_v=.99, position_m=POSITION)
+        r = process(scan, ex, INVERSE, calibration=cal, dc_limit=0, saturation_v=.99, position_m=POSITION,
+                    identifiability=False)
         if method == "TD-MPT":
-            m, ok = to_td(r, TD_EVAL)
-            if not ok.all():
+            # A feature may be a conditional value; nothing is reported from it.
+            m, _ = to_td(r, TD_EVAL)
+            if TD_EVAL[0] < 1/r.band[1] or TD_EVAL[-1] > 1/r.band[0]:
                 return None
             return np.log(np.maximum(np.trace(m, axis1=1, axis2=2)/3, 1e-9))
         m, ok = to_fd(r, FD_EVAL)
@@ -751,7 +773,7 @@ def optimiser_identifiability(*, budget):
         a = predicted_assessment(stated, [(p, stated.poses)])
         out[tag] = {"params": {k: float(v) for k, v in r["candidate"].params.items()},
                     "predicted_half_width": absolute_half_width(stated, [(p, stated.poses)]),
-                    "unobservable_slow_rad_s": a.ranges.unobservable_slow, "status": a.status.get("absolute_real"),
+                    "unobservable_slow_rad_s": a.ranges.unobservable_slow, "status": a.status.get("absolute"),
                     "time_s_per_pose": p.time_s}
     out["scope"] = "predicted on the physics model, best case"
     return out

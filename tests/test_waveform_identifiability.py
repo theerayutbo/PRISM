@@ -8,7 +8,7 @@ import pytest
 from prism.dsrf import TensorDSRF
 from prism.identifiability import assess, recommend
 from prism.physics_validator import RELAXATION_BLOCKING, RELAXATION_FLAGS, validate_relaxation
-from prism.relaxation_bounds import rate_bounds
+from prism.relaxation_bounds import Quantity, rate_bounds
 from prism.simulate import scan_poses
 from prism.unified import MPTResult
 from prism.waveform_model import (Candidate, absolute_half_width, predict, predicted_assessment, predicted_block, prior_covariance,
@@ -40,7 +40,7 @@ def test_predicted_data_equal_the_forward_model():
     s = scene(object_prior=BIG)
     p = predict(s, PULSE)
     z, c = slowest_allowed(BIG)
-    d = predicted_block(s, p, s.poses, (z, c), dc_limit=0.)
+    d = predicted_block(s, p, s.poses, (z, c), dc_range=(0., 0.))
     a = s.probe.design(s.position_m, s.poses)[:, :3].sum(1)
     want = predict(replace(s, zeta=z, library=()), PULSE).rows[:, 1:]@c
     assert np.allclose(d.b, want*np.linalg.norm(a)) and d.domains == ("td",) and d.offset.shape[1] == 0
@@ -77,6 +77,29 @@ def test_followups_cover_every_kind_and_are_evaluated():
     p = planner(BIG, PULSE, LOW)
     assert p.status()["action"] == "STOP_SUFFICIENT"
     assert AdaptivePlanner(NONE, [MS]).followups() == []
+
+
+def test_a_fragment_of_the_band_is_not_sufficient():
+    p = planner(SMALL, PULSE)
+    assert p.status()["action"] == "STOP_SUFFICIENT"
+    wide = AdaptivePlanner(replace(p.scene, report_band_hz=(20., 9e4)), [PULSE, MS], stop=EASY)
+    for q in scan_poses(8, seed=4):
+        wide.update(PULSE, q)
+    st = wide.status()
+    assert st["action"] == "ADD_MEASUREMENT" and st["identifiability"]["bands_rad_s"]["absolute"] is not None
+
+
+def test_possibly_magnetic_object_needs_more_than_a_pulse():
+    mag = replace(SMALL, relative_permeability=Quantity(1., 4., "grade unknown", "assumed", 1.))
+    assert planner(mag, PULSE).status()["action"] == "ADD_MEASUREMENT"
+    assert planner(mag, PULSE, MS).status()["action"] == "STOP_SUFFICIENT"
+
+
+def test_a_weaker_object_is_harder_than_the_planning_sphere():
+    s = scene(object_prior=SMALL)
+    seg = [(predict(s, PULSE), s.poses)]
+    full, faint = predicted_assessment(s, seg), predicted_assessment(s, seg, amplitude_scale=.002)
+    assert full.bands["absolute"] is not None and faint.status["absolute"] != full.status["absolute"]
 
 
 def test_infeasible_followups_are_listed_not_hidden():
@@ -147,11 +170,11 @@ def test_prediction_agrees_with_a_real_assessment_of_the_same_kind_of_data():
 T = np.geomspace(9e-6, 5e-4, 18)
 
 
-def result(assessment, *, zeta=(5e3, 5e4), c=(1e-6, 1e-6), domain="td", identified=True):
+def result(assessment, *, zeta=(5e3, 5e4), c=(1e-6, 1e-6), domain="td", identified=True, dc=None):
     m = TensorDSRF(np.array(zeta), np.array(c)[:, None, None]*np.eye(3), np.zeros((3, 3)), (2e3, 1e5), domain)
     q = {} if assessment is None else {
         "identifiability": dict(assessment.to_dict(), recommendations=recommend(assessment)), "absolute_identified": identified}
-    return MPTResult("TD-MPT", "td", T, m.td(T), np.full((18, 6), 1e-9), "table", quality=q, model=m)
+    return MPTResult("TD-MPT", "td", T, m.td(T), np.full((18, 6), 1e-9), "table", quality=q, model=m, dc_limit=dc)
 
 
 def fine():
@@ -184,6 +207,16 @@ def test_validator_flags_every_unsafe_state():
     hidden = replace(slow, bounds=replace(slow.bounds, upper_hard=1e3))
     assert "SLOWEST_MODE_UNSEEN" in validate_relaxation(result(hidden))["flags"]
     assert all(f in RELAXATION_FLAGS for f in RELAXATION_BLOCKING)
+    mix = replace(fine(), tests={"consistency": {"inconsistent": True}})
+    assert "DATA_SETS_CONTRADICT" in validate_relaxation(result(mix))["blocking"]
+    misfit = result(fine())
+    misfit.quality["relaxation"] = {"ok": False}
+    assert "RELAXATION_MODEL_MISFIT" in validate_relaxation(misfit)["blocking"]
+    part = replace(fine(), status=dict(fine().status, absolute="partially_identified"))
+    assert "PART_OF_BAND_IDENTIFIED" in validate_relaxation(result(part))["flags"]
+    magnetic = replace(fine(), bounds=replace(fine().bounds, dc_max_m3=1e-7))
+    assert "DC_LIMIT_ASSUMED" in validate_relaxation(result(magnetic, dc=np.zeros((3, 3))))["flags"]
+    assert "DC_LIMIT_ASSUMED" not in validate_relaxation(result(fine(), dc=np.zeros((3, 3))))["flags"]
 
 
 def test_validator_checks_the_fem_bank():

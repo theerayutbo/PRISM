@@ -17,13 +17,13 @@ import numpy as np
 from . import chirp, multisine, signal_evidence, stepped_sine
 from .coil_models import ProbeGeometry
 from .conventions import COMPONENTS, PHASOR, axis, nrmse_percent, pack
-from .dsrf import (TensorDSRF, eigen_report, fit_common_frame_fd, fit_tensor_fd, late_rate, rotate_frame,
+from .dsrf import (TensorDSRF, eigen_report, fit_common_frame_fd, fit_tensor_fd, late_rate, relaxation_grid, rotate_frame,
                    tensor_draws)
 from .fd_inversion import STRICT_POSE, apply_calibration, invert_spectrum, pose_gap, stack, subtract
 from .fem_reference import FEMSweep
-from .identifiability import (IDENTIFIED, Limits, assess, decay_block, join, prior_test, quantity_intervals,
+from .identifiability import (IDENTIFIED, Limits, assess, decay_block, join, narrowed, prior_test, quantity_intervals,
                               recommend, spectrum_block, term_flags)
-from .relaxation_bounds import ObjectPrior, RateBounds, rate_bounds
+from .relaxation_bounds import RateBounds, checked_bounds
 from .simulate import Bench, bipolar_pulse_current
 from .td_mpt import assemble, invert, relaxation_draws, relaxation_model, rx_pole_factor
 from .td_signal import apply_gates, extract, log_gates, measured_pulse
@@ -47,8 +47,9 @@ class MPTResult:
     model: TensorDSRF | None = None
     dc_limit: np.ndarray | None = None
     draws: tuple | None = None               # bootstrap (zeta, C copies), noise only
-    # Scalar data behind the identifiability assessment (not serialised).
+    # What the identifiability assessment rests on (not serialised).
     evidence: dict | None = field(default=None, repr=False, compare=False)
+    raw: object = field(default=None, repr=False, compare=False)
     bounds: RateBounds | None = field(default=None, repr=False, compare=False)
     physical_accuracy_validated: bool = False
 
@@ -107,10 +108,12 @@ class MPTResult:
                 "frame_id": self.frame_id, "tensor": pair,
                 "component_order": ["xx", "yy", "zz", "xy", "xz", "yz"],
                 "component_std": None if self.component_std is None else np.asarray(self.component_std).tolist(),
+                "axis_status": axis_status(self),
                 "principal_values": {"real": np.real(ev).tolist(), "imag": np.imag(ev).tolist(),
                                      "frame": rep["frame"].tolist(), "worst_row_leakage": rep["worst_row_leakage"],
                                      "common_frame_supported": rep["common_frame_supported"],
-                                     "isotropic": rep["isotropic"]},
+                                     "isotropic": rep["isotropic"],
+                                     "identifiability": (self.quality.get("identifiability") or {}).get("principal")},
                 "dsrf": None if self.model is None else {
                     "zeta_rad_s": self.model.zeta.tolist(), "C_m3": self.model.C.tolist(),
                     "C0_m3": None if self.model.C0 is None else self.model.C0.tolist(),
@@ -184,12 +187,11 @@ class MPTResult:
                 raise ValueError("relaxation model contradicts the tensor")
             out.quality["relaxation"] = {"relative_residual": off, "chi2_per_row": chi, "recomputed": True,
                                          "ok": _model_ok({"relative_residual": off, "chi2_per_row": chi})}
-            # Whether the data identify the absolute spectrum cannot be judged from a file:
-            # the gates and the pulse response are not in it. A spectrum can be judged again.
-            out = _reassess(out, quality)
         if draws is not None and (len(draws[1]) < 2 or not np.max(np.std(draws[1], axis=0)) > 0):
             raise ValueError("bootstrap draws carry no spread")
-        return out
+        # Whether the data identify anything cannot be judged from a pulse file: the gates and
+        # the pulse response are not in it. A spectrum can be judged again.
+        return _reassess(out, quality)
 
 
 def _model_mismatch(result, model):
@@ -365,17 +367,20 @@ def _dc_tensor(dc_limit):
 def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, dc_limit=None,
             settle_periods=1, saturation_v=None, frame_id="table", provenance=None, max_condition=1e4,
             method="tensor", fit_relaxations=True, bootstrap=16, background_tolerance=STRICT_POSE, max_air_drift=None,
-            object_prior=None, limits=Limits(), tolerance=0.1):
+            object_prior=None, limits=Limits(), tolerance=0.1, identifiability=True):
     """Raw captures to MPTResult. `calibration` maps Hz to complex RX factor (FD family).
 
     object_prior: ObjectPrior or RateBounds, what is known about the object before the
     measurement. It is the only thing that can exclude relaxations too slow to be seen.
     Without it a pulse result reports no absolute spectrum. `limits` describe what the
     instrument allows for the recommended additional measurements; `tolerance` is the
-    relative half width up to which a quantity counts as identified.
+    relative half width up to which a quantity counts as identified. identifiability=False
+    skips the assessment, which costs a second or two; nothing then counts as identified.
 
     dc_limit (0 for nonmagnetic, or a 3x3 tensor) is an assumption supplied by the
-    caller. Without it a TD result has no absolute spectrum. `bootstrap` is the number
+    caller. It is used for the point estimate only. What counts as identified follows from
+    `object_prior`: a nonmagnetic object has M(0) = 0, any other object has M(0) anywhere
+    up to the DC response of its enclosing sphere. `bootstrap` is the number
     of noise draws behind converted uncertainties. `background_tolerance` (metres,
     degrees) relaxes the matched-air-pose rule; the gaps used are reported.
     `max_air_drift` (ohm, or volts at the coil for TD-MPT) is required as soon as an
@@ -383,18 +388,20 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
     """
     if not isinstance(probe, ProbeGeometry) or not scan:
         raise ValueError("probe and at least one capture required")
-    bound = _bounds(object_prior)
+    bound = checked_bounds(object_prior)
     if isinstance(ex.design, dict) and "slowest_rate_rad_s" in ex.design:
         raise ValueError("slowest_rate_rad_s was removed: pass object_prior, so that the bound has a stated basis")
     prov = dict(provenance or {}, poses=len(scan), synthetic=_is_synthetic(scan))
     dc = _dc_tensor(dc_limit)
+    if bound is not None:
+        dc = _dc_allowed(dc, bound)
     if any(c.air_after is not None for c in scan) and max_air_drift is None:
         raise ValueError("air_after records need an explicit max_air_drift")
     if ex.method == "TD-MPT":
         if calibration is not None:
             raise ValueError("TD-MPT takes rx_pole_hz in its design, not a per-frequency calibration")
         return _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition,
-                           method, bootstrap, background_tolerance, max_air_drift, bound, limits, tolerance)
+                           method, bootstrap, background_tolerance, max_air_drift, bound, limits, tolerance, identifiability)
     rows, evidence, conf, gaps = _fd_rows(scan, ex, settle_periods, saturation_v, background_tolerance, max_air_drift)
     spec = stack(rows, confidence=conf)
     spec = apply_calibration(spec, calibration) if calibration is not None else spec
@@ -404,13 +411,20 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
         raise ValueError(f"tensor not observable at any frequency: {sorted(set(out['status']))}")
     model = draws = None
     relaxation = {"ok": False, "reason": "not fitted"}
+    w, m, cs = 2*np.pi*out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok]
+    raw = RawData("fd", out["frequency_hz"][ok], m, cs, _full_covariance(out["covariance"][ok], cs))
+    tested = _test_prior(raw, bound)
     if fit_relaxations and ok.sum() >= 4:
-        w, m, cs = 2*np.pi*out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok]
-        model = fit_tensor_fd(w, m, dc_limit=dc_limit, sigma=out["noise_std"][ok].mean(1))
+        grid = None
+        if bound is not None and not tested["contradicted"]:
+            # Rates that the stated object cannot have do not belong in its model.
+            z = relaxation_grid(w)
+            grid = np.r_[bound.lower, z[z > bound.lower*1.02]] if bound.lower > z[0] else z
+        model = fit_tensor_fd(w, m, zeta=grid, dc_limit=dc, sigma=out["noise_std"][ok].mean(1))
         relaxation = {"relative_residual": model.diagnostics["relative_residual"],
                       "chi2_per_row": model.diagnostics["chi2_per_row"],
                       "ok": _model_ok(model.diagnostics)}
-        draws = (model.zeta, tensor_draws(model, w, m, cs, domain="fd", dc_limit=dc_limit, n=bootstrap)[0])
+        draws = (model.zeta, tensor_draws(model, w, m, cs, domain="fd", dc_limit=dc, n=bootstrap)[0])
     r = MPTResult(ex.method, "fd", out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok],
                      frame_id, {"rx_calibrated": calibration is not None},
                      prov, {"status": list(np.array(out["status"])), "rank": out["rank"], "condition": out["condition"],
@@ -420,55 +434,140 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
                             "signal_evidence": evidence, "confidence": out["confidence"], "relaxation": relaxation,
                             "background_gap": {"max_m": max(g[0] for g in gaps), "max_deg": max(g[1] for g in gaps)}},
                      model, dc, draws)
-    return _assessed(r, _fd_blocks(r), bound, limits, tolerance) if model is not None else r
+    return _assessed(r, raw, bound, limits, tolerance, tested=tested, skip=not identifiability)
 
 
-def _bounds(prior):
-    if prior is None or isinstance(prior, RateBounds):
-        return prior
-    if not isinstance(prior, ObjectPrior):
-        raise ValueError("object_prior must be an ObjectPrior or RateBounds")
-    return rate_bounds(prior)
+def _test_prior(raw, bound):
+    """prior_test on the principal directions. What cannot be tested may not shape a fit."""
+    if bound is None:
+        return None
+    try:
+        blocks = raw.blocks(raw.frame(), bound)
+        return prior_test({k: blocks[k] for k in PRINCIPAL}, bound)
+    except ValueError as exc:
+        return {"contradicted": True, "reason": str(exc)}
+
+
+def _dc_allowed(dc, bound):
+    """DC limit consistent with the stated object, or an error."""
+    if bound.nonmagnetic:
+        if dc is not None and np.max(np.abs(dc)) > 0:
+            raise ValueError("dc_limit contradicts a nonmagnetic object_prior")
+        return np.zeros((3, 3))
+    if dc is not None:
+        w = np.linalg.eigvalsh(dc)
+        if w[0] < -1e-9*bound.dc_max_m3 or w[-1] > bound.dc_max_m3*(1+1e-9):
+            raise ValueError(f"dc_limit is impossible for the stated object (0 to {bound.dc_max_m3:.3g} m^3 per axis)")
+    return dc
 
 
 DIAGONAL = ("xx", "yy", "zz")
+PRINCIPAL = ("p1", "p2", "p3")
 
 
-def _diagonals(tensors, std):
-    """mean/xx/yy/zz values and stds. The mean takes the stds as fully correlated, which
-    is an upper bound (the time-zero error is common to all components)."""
-    d = np.diagonal(tensors, axis1=1, axis2=2)
-    out = {"mean": (d.mean(1), std[:, :3].sum(1)/3)}
-    out.update({k: (d[:, i], std[:, i]) for i, k in enumerate(DIAGONAL)})
-    return out
+@dataclass(frozen=True)
+class RawData:
+    """Tensors as inverted, before any relaxation fit, with what is needed to assess them.
+
+    The assessment works on scalar values: the mean, the principal directions and the
+    diagonal. It decides on the principal directions, so it does not depend on the frame
+    the tensor is written in. Uncertainty comes from the full covariance when there is one,
+    otherwise (a loaded file) from a worst-case sum of the component stds.
+    """
+    domain: str
+    axis: np.ndarray
+    tensors: np.ndarray
+    std: np.ndarray
+    covariance: np.ndarray | None = None
+    weight: object = None
+    edges: np.ndarray | None = None
+    dc: np.ndarray | None = None
+
+    def frame(self):
+        return eigen_report(self.tensors, component_std=self.std if np.all(self.std > 0) else None)["frame"]
+
+    def blocks(self, frame, bound):
+        out, m = {}, pack(self.tensors)
+        coef = {"mean": np.array([1, 1, 1, 0, 0, 0])/3}
+        for name, (x, y, z) in list(zip(PRINCIPAL, np.asarray(frame).T))+list(zip(DIAGONAL, np.eye(3))):
+            coef[name] = np.array([x*x, y*y, z*z, 2*x*y, 2*x*z, 2*y*z])
+        for name, c in coef.items():
+            s = (np.abs(c)@self.std.T if self.covariance is None
+                 else np.sqrt(np.einsum("i,kij,j->k", c, self.covariance, c)))
+            s = np.maximum(s, 1e-300)
+            if self.domain == "fd":
+                # The DC limit stays unknown: a spectrum has to show its own.
+                out[name] = spectrum_block(self.axis, m@c, s)
+            else:
+                rng = None if bound is None else (0.0, bound.dc_max_m3)
+                point = None if self.dc is None else float(pack(self.dc[None])[0]@c)
+                out[name] = decay_block(self.axis, m@c, s, weight=self.weight, edges=self.edges, dc_limit=point, dc_range=rng)
+        return out
 
 
-def _dc_of(dc, key):
-    if dc is None:
-        return None
-    return float(np.trace(dc)/3 if key == "mean" else dc[DIAGONAL.index(key), DIAGONAL.index(key)])
+def _full_covariance(covariance, std, extra=None):
+    """Covariance whose diagonal is std^2; what `covariance` does not hold is uncorrelated."""
+    c = np.array(covariance) if extra is None else np.array(covariance)+extra
+    k = np.arange(6)
+    c[:, k, k] += np.maximum(std**2-c[:, k, k], 0)
+    return c
 
 
-def _fd_blocks(r):
-    return {k: spectrum_block(r.axis, v, s, dc_limit=_dc_of(r.dc_limit, k))
-            for k, (v, s) in _diagonals(r.tensors, r.component_std).items()}
+DECIDING = ("mean",)+PRINCIPAL
 
 
-def _assessed(result, blocks, bound, limits, tolerance=0.1, *, omega=None, t_s=None):
-    """Attach the identifiability assessment. Reports, never repairs."""
+def _assessed(result, raw, bound, limits, tolerance=0.1, *, omega=None, t_s=None, tested=None, skip=False):
+    """Attach the identifiability assessment. Reports, never repairs. An assessment that
+    cannot be made leaves everything unidentified."""
     lo, hi = result.band
     omega = np.geomspace(lo, hi, 9) if omega is None else omega
     if t_s is None:
-        t_s = np.geomspace(1/hi, 1/lo, 6)
-    a = assess(blocks, bounds=bound, omega=omega, t_s=t_s, tolerance=tolerance)
+        t_s = np.geomspace(1/hi, 1/lo, 7)
     q = dict(result.quality)
-    q["identifiability"] = dict(a.to_dict(), recommendations=recommend(a, limits), tolerance=tolerance)
-    q["absolute_band_rad_s"] = a.bands.get("absolute_real")
-    q["absolute_identified"] = a.bands.get("absolute_real") is not None
+    try:
+        if skip:
+            raise ValueError("not requested for this result")
+        frame = raw.frame()
+        blocks = raw.blocks(frame, bound)
+        a = assess({k: blocks[k] for k in DECIDING}, bounds=bound, omega=omega, t_s=t_s, tolerance=tolerance,
+                   test_prior=True if tested is None else tested)
+    except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        q.update(identifiability=None, identifiability_error=str(exc), absolute_identified=False, absolute_band_rad_s=None,
+                 step_band_s=None, step_response_identifiable=False, assumption="not assessed: "+str(exc))
+        return replace(result, quality=q, evidence=None, raw=raw, bounds=bound)
+    a = _fit_inside(a, result, frame, tolerance)
+    q["identifiability"] = dict(a.to_dict(), recommendations=recommend(a, limits), tolerance=tolerance, frame=frame)
+    q["absolute_band_rad_s"] = a.bands.get("absolute")
+    q["absolute_identified"] = a.bands.get("absolute") is not None
+    q["step_band_s"] = a.bands.get("step_decay")
     q["step_response_identifiable"] = a.status.get("step_decay") == IDENTIFIED
-    q["assumption"] = ("none about slow relaxations: they are not bounded" if a.ranges.excluded_slow_below is None else
+    q["assumption"] = ("none about slow relaxations: they are not bounded" if not a.bounded else
                        f"no relaxation slower than {a.ranges.excluded_slow_below:.4g} rad/s: "+"; ".join(a.assumptions))
-    return replace(result, quality=q, evidence=blocks, bounds=bound)
+    return replace(result, quality=q, evidence=blocks, raw=raw, bounds=bound)
+
+
+def _fit_inside(a, result, frame, tolerance):
+    """Withdraw points where the fitted relaxation model leaves the profile interval: the
+    number that would be reported is then not the one the interval is about."""
+    m = result.model
+    if m is None or not a.curves:
+        return a
+    u = np.asarray(frame)
+    first = next(iter(a.curves.values()))
+
+    def outside(values, key):
+        bad = np.zeros(len(values), bool)
+        size = np.max([c[key].size for c in a.curves.values()], axis=0)
+        for i, k in enumerate(PRINCIPAL):
+            c = a.curves[k][key]
+            v = np.einsum("a,kab,b->k", u[:, i], values, u[:, i])
+            slack = .02*size
+            bad |= (v < c.low-slack) | (v > c.high+slack)
+        return bad
+    if result.domain == "td" and m.C0 is not None:
+        fd = m.fd(first["real"].axis)
+        a = narrowed(a, "absolute", outside(fd.real, "real") | outside(fd.imag, "imag"), tolerance)
+    return narrowed(a, "step_decay", outside(m.td(first["decay"].axis), "decay"), tolerance)
 
 
 def _ranges(result):
@@ -476,28 +575,45 @@ def _ranges(result):
 
 
 def term_report(result):
-    """Status of every relaxation term in the model. Terms outside the observable range are
-    fit artefacts of the grid or pure prior, and must not be shown as reconstructed."""
+    """Rate-range class of every relaxation term in the model. No term is identified on its
+    own: many grids fit equally well. Only sums over the observable range are constrained."""
     r = _ranges(result)
     if result.model is None or r is None:
-        return {"term_status": None, "reconstructed": None, "dc_limit_identified": False}
+        return {"term_status": None, "individually_identified": None, "dc_limit_identified": False}
     flags = term_flags(result.model.zeta, r)
-    return {"term_status": flags, "reconstructed": [f == "observable" for f in flags],
-            "dc_limit_identified": bool(result.dc_limit is not None and r["excluded_slow_below"] is not None)}
+    return {"term_status": flags, "individually_identified": [False]*len(flags),
+            "dc_limit_identified": bool(result.dc_limit is not None and result.bounds is not None and result.bounds.nonmagnetic
+                                        and r["excluded_slow_below"] is not None),
+            "note": "terms of a grid fit; only sums over the observable range are constrained"}
+
+
+def axis_status(result):
+    """Per axis point: 'measured' for a spectrum, 'identified' or 'conditional' for a
+    step-off decay. A conditional value rests on slow relaxations nobody has seen."""
+    if result.domain == "fd":
+        return ["measured" if result.method in METHODS[:4] else "reference"]*len(result.axis)
+    if result.method not in METHODS[:4]:
+        return ["reference"]*len(result.axis)
+    band = result.quality.get("step_band_s")
+    return ["identified" if band is not None and band[0]*(1-1e-9) <= t <= band[1]*(1+1e-9) else "conditional"
+            for t in result.axis]
 
 
 def _reassess(result, quality):
     """Assessment of a loaded record. Nothing in the file is trusted for this."""
     q = dict(result.quality)
-    stated = quality.get("identifiability")
-    if result.domain == "td" or result.component_std is None or result.model is None:
-        q.update(absolute_identified=False, absolute_band_rad_s=None, step_response_identifiable=False,
-                 identifiability=None, identifiability_stated_in_file=stated,
-                 assumption="not assessed: the raw gates are not part of a saved record")
-        return replace(result, quality=q)
+    if result.method not in METHODS[:4]:
+        return result
+    q["identifiability_stated_in_file"] = quality.get("identifiability")
+    for k in ("identifiability", "absolute_band_rad_s", "step_band_s"):
+        q[k] = None
+    q.update(absolute_identified=False, step_response_identifiable=False,
+             assumption="not assessed: the raw data are not part of a saved record")
+    out = replace(result, quality=q)
+    if result.domain == "td" or result.component_std is None or not np.all(result.component_std > 0):
+        return out
     # No prior is taken from the file, so only what the spectrum itself shows remains.
-    return _assessed(replace(result, quality=dict(q, identifiability_stated_in_file=stated)),
-                     _fd_blocks(result), None, Limits())
+    return _assessed(out, RawData("fd", out.axis, out.tensors, out.component_std), None, Limits())
 
 
 def _model_ok(diagnostics):
@@ -508,7 +624,7 @@ def _model_ok(diagnostics):
 
 
 def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition, method,
-                bootstrap, pose_tolerance, max_air_drift, bound, limits, tolerance):
+                bootstrap, pose_tolerance, max_air_drift, bound, limits, tolerance, assess_it=True):
     d = ex.design
     if saturation_v is None:
         full = scan[0].sample.meta.get("adc_full_scale_v")
@@ -531,6 +647,8 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
         diag.append(tr.diagnostics)
         trs.append(tr)
     data = assemble(gates, [c.pose for c in scan], ref)
+    if len(data.center_s) < 4:
+        raise ValueError("fewer than four gates hold signal: the object decays before the first gate, or is too weak")
     out = invert(data, probe, position_m=position_m, bounds=bounds, max_condition=max_condition, method=method)
     # A time-zero error is common to all poses, so it does not average out: add its
     # effect on M(t) to the stated uncertainty. Every fit downstream sees it.
@@ -553,14 +671,20 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
         ok = np.ones(len(z), bool) if rx_pole is None else z < .5*2*np.pi*rx_pole
         f[ok] = factor(z[ok])*(rx_pole_factor(z[ok], rx_pole, d.get("rx_order", 2)) if rx_pole else 1)
         return f
-    blocks = {k: decay_block(data.center_s, v, np.maximum(e, 1e-300), weight=weight, edges=data.edges_s,
-                             dc_limit=_dc_of(dc, k))
-              for k, (v, e) in _diagonals(out["tensors"], out["component_std"]).items()}
+    extra = slope[:, :, None]*slope[:, None, :]*t0_std**2 if np.ndim(slope) else None
+    rawdata = RawData("td", data.center_s, out["tensors"], out["component_std"],
+                      _full_covariance(out["linear"]["covariance"], out["component_std"], extra), weight, data.edges_s, dc)
     # A prior that the data contradict must not shape the reconstruction either.
-    refuted = bound is not None and prior_test(blocks["mean"], bound)["contradicted"]
+    tested = _test_prior(rawdata, bound)
+    refuted = tested is not None and tested["contradicted"]
     known = None if bound is None or refuted else bound.lower
     chain = {"factor": factor, "rx_pole_hz": rx_pole, "rx_order": d.get("rx_order", 2), "sigma": sig, "min_rate": known}
-    model = relaxation_model(data.center_s, data.edges_s, out["tensors"], **chain)
+    try:
+        model = relaxation_model(data.center_s, data.edges_s, out["tensors"], **chain)
+    except ValueError as exc:
+        if known is not None and known > .2/data.center_s[0]:
+            raise ValueError("the stated object is faster than these gates: use earlier gates or higher frequencies") from exc
+        raise
     if dc is not None:
         model = replace(model, C0=dc-model.C.sum(0))
     step = model.td(data.center_s)
@@ -600,27 +724,29 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
                          "std_note": "bootstrap of gate noise through the pulse-corrected fit, widened to the "
                                      "identifiability interval where that is finite; model error excluded"},
                   model, dc, draws)
-    r = _assessed(r, blocks, bound, limits, tolerance, t_s=np.geomspace(data.center_s[0], data.center_s[-1], 8))
+    r = _assessed(r, rawdata, bound, limits, tolerance, t_s=np.geomspace(data.center_s[0], data.center_s[-1], 8),
+                  tested=tested, skip=not assess_it)
     return replace(r, component_std=_widened(r))
 
 
 def _widened(r):
-    """Component std not smaller than half the (two-sigma) identifiability interval."""
-    curves = r.quality["identifiability"]["intervals"]
-    std = np.array(r.component_std)
+    """Component std not smaller than half the identifiability interval where that is
+    finite. Where it is not, `axis_status` says conditional and the std is noise only."""
+    q = r.quality.get("identifiability")
+    if q is None:
+        return r.component_std
     extra = np.zeros((len(r.axis), 3))
-    for i, k in enumerate(DIAGONAL):
-        c = curves[k]["decay"]
+    for i, k in enumerate(PRINCIPAL):
+        c = q["intervals"][k]["decay"]
         lo, hi = (np.array([np.nan if v is None else v for v in c[n]], float) for n in ("low", "high"))
         half = (hi-lo)/4
         ok = np.isfinite(half) & (half > 0)
         if ok.sum() >= 2:
             extra[:, i] = np.exp(np.interp(np.log(r.axis), np.log(np.asarray(c["axis"])[ok]), np.log(half[ok])))
-    std[:, :3] = np.maximum(std[:, :3], extra)
-    # A hidden positive semidefinite term obeys |xy| <= sqrt(xx*yy).
-    for j, (a, b) in enumerate(((0, 1), (0, 2), (1, 2))):
-        std[:, 3+j] = np.maximum(std[:, 3+j], np.sqrt(extra[:, a]*extra[:, b]))
-    return std
+    # Worst case over the principal directions, in every component.
+    u = np.asarray(q["frame"])
+    w = np.einsum("ap,bp,kp->kab", np.abs(u), np.abs(u), extra)
+    return np.maximum(r.component_std, pack(w))
 
 
 def _reference_model(omega, tensors, n0):
@@ -664,8 +790,15 @@ def rotate_result(result, rotation, frame_id):
         model = replace(model, C=turn(model.C), C0=None if model.C0 is None else turn(model.C0))
     prov = dict(result.provenance, derived=list(result.provenance.get("derived", []))+["rotated to "+frame_id])
     return replace(result, tensors=turn(result.tensors), model=model, frame_id=frame_id, provenance=prov,
-                   component_std=None, draws=None, evidence=None,
+                   component_std=None, draws=None, evidence=None, raw=None,
+                   quality={**result.quality, "identifiability": _turned(result, r)},
                    dc_limit=None if result.dc_limit is None else turn(result.dc_limit))
+
+
+def _turned(result, r):
+    """Principal directions turn with the tensor; the verdict on them does not change."""
+    q = result.quality.get("identifiability")
+    return None if q is None else dict(q, frame=(r@np.asarray(q["frame"])).tolist())
 
 
 def from_truth(obj, frequency_hz, *, label="analytic"):
@@ -719,7 +852,7 @@ def to_fd_interval(result, frequency_hz, *, tolerance=0.1):
     w = 2*np.pi*axis(frequency_hz, "frequency")
     bounded = bool(_ranges(result) and _ranges(result)["excluded_slow_below"] is not None)
     out = {}
-    for k in DIAGONAL:
+    for k in DIAGONAL+PRINCIPAL:
         d = result.evidence[k]
         q = quantity_intervals(d, low_rate=result.bounds.lower if bounded else d.window[0]/1000, omega=w,
                                cap=result.bounds.amplitude_max_m3 if bounded else None, bounded=bounded,
@@ -730,28 +863,32 @@ def to_fd_interval(result, frequency_hz, *, tolerance=0.1):
 
 def combined_assessment(results, *, object_prior=None, omega=None, t_s=None, limits=Limits(), tolerance=0.1):
     """Joint assessment of several results of one object in one frame, e.g. a pulse scan
-    plus a low-frequency multisine. The data are fitted together; nothing is averaged."""
+    plus a low-frequency multisine. The data are fitted together; nothing is averaged.
+
+    Data sets that contradict each other identify nothing. The same data given twice is an
+    error, because repeats would narrow every interval.
+    """
     results = list(results)
-    if len(results) < 2 or any(r.evidence is None for r in results):
+    if len(results) < 2 or any(r.evidence is None or r.raw is None for r in results):
         raise ValueError("at least two results with their data required")
     if len({r.frame_id for r in results}) != 1:
         raise ValueError("results must share one frame")
-    # A DC limit assumed for one result must not decide what another one measured.
-    blocks = {k: join([_free_dc(r.evidence[k]) for r in results]) for k in ("mean",)+DIAGONAL}
+    for i, r in enumerate(results):
+        for other in results[:i]:
+            if other.raw.tensors.shape == r.raw.tensors.shape and np.array_equal(other.raw.tensors, r.raw.tensors):
+                raise ValueError("the same data set was given twice")
+    bound = checked_bounds(object_prior)
+    # One set of directions for all: those of the data set with the best signal.
+    best = max(results, key=lambda r: float(np.median(np.linalg.norm(r.raw.tensors, axis=(1, 2))
+                                                      / np.linalg.norm(r.raw.std, axis=1))))
+    frame = np.asarray(best.quality["identifiability"]["frame"])
+    parts = [r.raw.blocks(frame, bound) for r in results]
+    blocks = {k: join([q[k] for q in parts]) for k in DECIDING}
     lo, hi = min(r.band[0] for r in results), max(r.band[1] for r in results)
-    a = assess(blocks, bounds=_bounds(object_prior), omega=np.geomspace(lo, hi, 11) if omega is None else omega,
-               t_s=np.geomspace(1/hi, 1/lo, 8) if t_s is None else t_s, tolerance=tolerance)
+    a = assess(blocks, bounds=bound, omega=np.geomspace(lo, hi, 11) if omega is None else omega,
+               t_s=np.geomspace(1/hi, 1/lo, 8) if t_s is None else t_s, tolerance=tolerance,
+               parts=[{k: q[k] for k in PRINCIPAL} for q in parts])
     return a, recommend(a, limits)
-
-
-def _free_dc(d):
-    """Same data with the DC limit turned into an unknown."""
-    if d.dc is None or d.domains == ("td",):
-        return replace(d, dc=None)
-    n = len(d.b)//2
-    s = -d.kernel(np.array([1e-9]))[:n, 0]          # Re kernel of a static term is -1/sigma
-    col = np.r_[s, np.zeros(n)][:, None]
-    return replace(d, b=d.b+col[:, 0]*d.dc, offset=col, dc=None)
 
 
 def imaginary_from_decay(result, frequency_hz):
@@ -780,16 +917,27 @@ def imaginary_from_decay(result, frequency_hz):
     return im, std, (w >= lo*(1-1e-9)) & (w <= hi*(1+1e-9))
 
 
+def _step_mask(result, t):
+    """Times at which the step-off decay is identified. References are exact by definition."""
+    if result.method not in METHODS[:4]:
+        return np.ones(len(t), bool)
+    band = result.quality.get("step_band_s")
+    if band is None:
+        return np.zeros(len(t), bool)
+    return (t >= band[0]*(1-1e-9)) & (t <= band[1]*(1+1e-9))
+
+
 def to_td(result, t_s, *, factor=None):
-    """Step-off decay (or pulse response when a factor is given) with a support mask."""
+    """Step-off decay (or pulse response when a factor is given) with a support mask. The
+    mask is False where the decay rests on relaxations nobody has seen."""
     t = axis(t_s, "t")
     lo, hi = result.band
     ok = (t >= 1/hi*(1-1e-9)) & (t <= 1/lo*(1+1e-9))
     if result.domain == "td" and factor is None and len(t) == len(result.axis) and np.allclose(t, result.axis, rtol=1e-9):
-        return result.tensors, ok
+        return result.tensors, ok & _step_mask(result, t)
     m = _model(result)
     weight = None if factor is None else np.asarray(factor(m.zeta), float)
-    return m.td(t, weight), ok
+    return m.td(t, weight), ok & _step_mask(result, t)
 
 
 def converted_std(result, ax, *, domain):
@@ -818,8 +966,11 @@ def converted_std(result, ax, *, domain):
     return np.sqrt(d.var(0, ddof=1)+off)
 
 
-def compare(measured, reference, *, domain, points=24, align="none", threshold=.01):
+def compare(measured, reference, *, domain, points=24, align="none", threshold=.01, identified_only=True):
     """Direct comparison on the common supported axis.
+
+    Decays are compared where both sides are identified. identified_only=False compares the
+    conditional values too; that is for evaluating the method, not for reporting a result.
 
     align="none" needs equal frames. align="principal" compares principal values after
     each side is rotated to its own common frame, and reports whether that is supported.
@@ -850,7 +1001,15 @@ def compare(measured, reference, *, domain, points=24, align="none", threshold=.
             ax = measured.axis[(measured.axis >= 1/hi*(1-1e-9)) & (measured.axis <= 1/lo*(1+1e-9))]
         else:
             ax = np.geomspace(1/hi, 1/lo, points)
-        a, _ = to_td(measured, ax)
+        _, ka = to_td(measured, ax)
+        _, kb = to_td(reference, ax)
+        if identified_only:
+            ax = ax[ka & kb]
+            if len(ax) < 2:
+                raise ValueError("the decay is identified at too few common times")
+        # A subset of the native gates keeps the native values.
+        keep = np.isin(measured.axis, ax) if measured.domain == "td" else None
+        a = measured.tensors[keep] if keep is not None and keep.sum() == len(ax) else to_td(measured, ax)[0]
         b, _ = to_td(reference, ax)
     if len(ax) < 2:
         raise ValueError("common band holds too few points")

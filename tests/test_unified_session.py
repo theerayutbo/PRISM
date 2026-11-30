@@ -250,10 +250,10 @@ def test_failed_reconstruction_is_not_sufficient(monkeypatch):
 
 
 def test_pulse_view_states_its_assumption_and_interval():
-    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), max_poses=9)
+    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), max_poses=12)
     while s.step():
         pass
-    p = s.snapshot()["panels"]
+    p = s.snapshot()["panels"]          # the twelfth pose is an assessed one
     assert "calliper" not in p["result"]["assumption"] and "no relaxation slower" in p["result"]["assumption"]
     assert p["mpt"]["interval_half_width_pct"] > 0
     with pytest.raises(ValueError):
@@ -276,6 +276,30 @@ def test_unidentifiable_pulse_scan_is_reviewed_with_recommendations(prior):
     assert ("object_prior" in kinds) == (prior is None)
     assert any(f.get("predicted", {}).get("resolves") for f in st["followups"])
     json.dumps(st, allow_nan=False)
+
+
+def test_spectral_session_is_not_green_when_the_physics_check_blocks():
+    """Multisine on a 14 mm copper sphere that is stated as 5 mm."""
+    from prism.relaxation_bounds import NONMAGNETIC, ObjectPrior, Quantity
+    wrong = ObjectPrior(Quantity.around(.005, .02, "calliper"), NONMAGNETIC, Quantity.around(5.8e7, .05, "meter"))
+    s = UnifiedSession(waveform="multisine", object_name="slow_copper_sphere", object_prior=wrong)
+    while s.step():
+        pass
+    st = s.snapshot()
+    assert st["decision"]["action"] == "REVIEW" and "physics_check" in st["decision"]["reason"]
+    assert not st["sufficiency"]["sufficient"]
+
+
+def test_green_needs_the_whole_reporting_band():
+    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), report_band_hz=(100., 9e4))
+    while s.step():
+        pass
+    st = s.snapshot()
+    assert st["decision"]["action"] == "REVIEW" and not st["sufficiency"]["sufficient"]
+    m = st["panels"]["mpt"]
+    band = st["panels"]["identifiability"]["bands_rad_s"]["absolute"]
+    assert min(m["x"]) >= band[0]/(2*np.pi)*.999 and max(m["x"]) <= band[1]/(2*np.pi)*1.001
+    assert len(m["axis_status"]) == 3
 
 
 def test_decay_gate_needs_an_identifiability_statement():

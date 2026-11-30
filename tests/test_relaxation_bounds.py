@@ -8,7 +8,7 @@ import pytest
 
 from prism.analytic import sphere_relaxations
 from prism.fem_reference import upstream_validation_sweeps
-from prism.relaxation_bounds import (NONMAGNETIC, UNIVERSAL_CONDUCTIVITY, ObjectPrior, Quantity, bounds_with_fem,
+from prism.relaxation_bounds import (NONMAGNETIC, UNIVERSAL_CONDUCTIVITY, ObjectPrior, Quantity, bounds_with_fem, checked_bounds,
                                      fem_constraints, fem_mesh_path, mesh_outer_radius, rate_bounds, slowest_significant,
                                      sphere_slowest)
 from .fem_data import ROOT, requires_fem
@@ -74,6 +74,30 @@ def test_percentiles_describe_the_bound_and_the_weakest_input_is_named():
     json.dumps(b.to_dict(), allow_nan=False)
 
 
+def test_bound_states_its_confidence_and_dc_range():
+    b = rate_bounds(prior())
+    assert np.isclose(b.confidence, 1-.05/2-.05/2) and b.dc_max_m3 == 0 and b.nonmagnetic
+    m = rate_bounds(prior(mu=Quantity(1, 3, "x", "assumed", 1.)))
+    a = m.prior.outer_radius_m.high
+    assert np.isclose(m.dc_max_m3, 4*np.pi*a**3*2/5) and not m.nonmagnetic
+    assert np.isclose(m.amplitude_max_m3, 2*np.pi*a**3+m.dc_max_m3)
+    # Permeability percentiles are not clamped to the interval.
+    q = Quantity(50, 400, "x", "assumed", .9)
+    wide = rate_bounds(prior(mu=q))
+    rng = np.random.default_rng(1)
+    mc = [sphere_slowest(1., 1., v) for v in np.maximum(q.sample(rng, 400), 1)]
+    s = np.array(mc)/(Quantity.around(3e7, .03, "m").sample(rng, 400)*Quantity.around(.007, .02, "c").sample(rng, 400)**2)
+    assert np.allclose([wide.lower_percentiles["p5"], wide.lower_percentiles["p95"]], np.percentile(s, [5, 95]), rtol=.3)
+
+
+def test_bounds_cannot_be_handed_over_without_their_prior():
+    b = rate_bounds(prior())
+    assert checked_bounds(b) is b and checked_bounds(None) is None and checked_bounds(prior()).lower == b.lower
+    for bad in (replace(b, prior=None), replace(b, lower_hard=b.lower_hard*3), replace(b, assumptions=()), 3000.):
+        with pytest.raises(ValueError):
+            checked_bounds(bad)
+
+
 def test_unknown_conductivity_uses_the_universal_limit_and_says_so():
     b = rate_bounds(prior(s=None))
     assert np.isclose(b.lower_hard, np.pi**2/(MU0*UNIVERSAL_CONDUCTIVITY*prior().outer_radius_m.high**2), rtol=1e-9)
@@ -97,6 +121,7 @@ def test_dimensions_give_outer_and_inner_spheres():
 
 @pytest.mark.parametrize("bad", [lambda: Quantity(0, 1, "x"), lambda: Quantity(2, 1, "x"), lambda: Quantity(1, 2, " "),
                                  lambda: Quantity(1, 2, "x", "guess"), lambda: Quantity(1, 2, "x", "assumed", .2),
+                                 lambda: prior(mu=Quantity(1, 2, "x", "assumed", .6)),
                                  lambda: prior(mu=Quantity(.5, 1, "x")), lambda: rate_bounds({"a": 1}),
                                  lambda: prior(inner_radius_m=Quantity(.02, .03, "x")),
                                  lambda: ObjectPrior.from_dimensions([1, 2], .1, relative_permeability=NONMAGNETIC)])
@@ -191,19 +216,19 @@ def test_fem_scaling_follows_size_and_conductivity(bank):
 
 
 @requires_fem
-def test_fem_is_advisory_unless_qualified_and_of_the_stated_shape(bank):
+def test_fem_constrains_what_is_plausible_and_never_moves_the_bound(bank):
     sw, radii = bank
     b = bounds_with_fem(prior(), sw, outer_radius_alpha=radii)
     assert b.lower == b.lower_hard and b.plausible_slowest()["fem_status"] == "advisory"
     assert {r["case"] for r in b.fem["cases"] if r["status"] == "UNUSABLE"} >= {"OCC_key_4", "OCC_thin_disc_magnetic_32"}
-    # Software check of the rule; the sweep is not really qualified.
-    good = {"OCC_dualbar": replace(sw["OCC_dualbar"], mesh_converged=True, model_domain_valid=True)}
-    other = bounds_with_fem(prior(), good, outer_radius_alpha=radii)
-    assert other.lower == other.lower_hard
-    same = bounds_with_fem(prior(shape="fem:OCC_dualbar"), good, outer_radius_alpha=radii)
-    assert same.lower > 2*same.lower_hard and same.plausible_slowest()["fem_status"] == "qualified"
-    unq = bounds_with_fem(prior(shape="fem:OCC_dualbar"), sw, outer_radius_alpha=radii)
-    assert unq.lower == unq.lower_hard
+    # Even a qualified sweep of the stated shape only changes the label (software check:
+    # the sweep is not really qualified). A cube of another permeability can be slower.
+    good = {"OCC_sphere_prism_32": replace(sw["OCC_sphere_prism_32"], mesh_converged=True, model_domain_valid=True)}
+    wide = prior(mu=Quantity(1, 200, "unknown grade", "assumed", 1.), shape="OCC_sphere_prism_32")
+    q = bounds_with_fem(wide, good, outer_radius_alpha=radii)
+    assert q.plausible_slowest()["fem_status"] == "qualified" and q.lower == rate_bounds(wide).lower_hard
+    lo, hi = b.plausible_slowest()["fem_rad_s"]
+    assert b.lower <= lo <= hi
 
 
 @requires_fem

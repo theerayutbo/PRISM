@@ -22,8 +22,8 @@ CRITERIA = {
     "stability": "tensor change within max_relative_change at every axis point, for stable_checks consecutive "
                  "updates with new poses while every other criterion holds",
     "coverage": "field-direction coverage at least min_coverage",
-    "identifiability": "the data identify an absolute spectrum: measured directly (spectral data), or inferred from pulse "
-                       "data under a stated physics bound that the data do not contradict",
+    "identifiability": "the data identify an absolute spectrum over the whole reporting band: measured directly (spectral "
+                       "data), or inferred from pulse data under a stated physics bound; no physics check contradicts it",
     "signal": "no signal warning among the failure types this method can see, and no repeated observation",
 }
 
@@ -63,8 +63,9 @@ class SufficiencyGate:
     def evaluate(self, observations, sigma, design, channels, *, warnings=(), untested=(), identifiability=None):
         """observations, sigma: (A, P*C) calibrated y = design @ m, real or complex.
 
-        Complex data are spectra. Real data are decays and need `identifiability`:
-        {"identified": bool, "value": ...} from the calculator. Missing means failed.
+        `identifiability`: {"identified": bool, "value": ...} from the calculator and the
+        physics validator. Real data are decays: missing means failed. Complex data are
+        spectra: missing means measured directly, a failed statement blocks them too.
         """
         y, s = np.asarray(observations), np.asarray(sigma, float)
         a = np.asarray(design, float)
@@ -84,12 +85,10 @@ class SufficiencyGate:
         out["poses"].update(value=poses, limit=self.min_poses, supplied=total)
         out["signal"].update(value=warnings, limit=[], untested=sorted(set(untested)))
         out["signal"]["pass"] = not warnings
-        if np.iscomplexobj(y):
-            out["identifiability"].update(value="measured directly")
-            out["identifiability"]["pass"] = True
-        else:
-            out["identifiability"].update(value=None if identifiability is None else identifiability.get("value"))
-            out["identifiability"]["pass"] = bool(identifiability is not None and identifiability.get("identified") is True)
+        claim = identifiability or {}
+        direct = np.iscomplexobj(y) and identifiability is None
+        out["identifiability"].update(value="measured directly" if direct else claim.get("value"), limit=claim.get("limit"))
+        out["identifiability"]["pass"] = bool(direct or claim.get("identified") is True)
         cov = direction_coverage(a)
         out["coverage"].update(value=cov, limit=self.min_coverage)
         out["coverage"]["pass"] = cov >= self.min_coverage
@@ -104,7 +103,7 @@ class SufficiencyGate:
         out["rank"]["pass"] = rank == 6
         if rank < 6:
             self.reset()
-            return self._finish(out)
+            return self.finish(out)
         # Holdout is chosen by distinct pose, so copies can never sit on both sides.
         hold = np.repeat(group % self.holdout_every == self.holdout_every-1, channels)
         tensors, rel, res, held, cond = [], [], [], [], []
@@ -112,7 +111,7 @@ class SufficiencyGate:
             q = quality(a, y[k], s[k], max_condition=1e12, max_normalized_rms=self.max_residual)
             if q["tensor"] is None or q["normalized_residual_rms"] is None:
                 self.reset()
-                return self._finish(out)
+                return self.finish(out)
             tensors.append(pack(q["tensor"]))
             rel.append(np.linalg.norm(q["component_std_noise_only"])/max(np.linalg.norm(tensors[-1]), 1e-300))
             res.append(q["normalized_residual_rms"])
@@ -153,20 +152,20 @@ class SufficiencyGate:
         out["stability"].update(value=change, streak=self._streak)
         out["stability"]["pass"] = bool(change is not None and change <= self.max_relative_change
                                         and self._streak >= self.stable_checks)
-        return self._finish(out)
+        return self.finish(out)
 
     @staticmethod
-    def _finish(out):
+    def finish(out):
         ok = all(c["pass"] for c in out.values())
         return {"sufficient": bool(ok), "status": "SUFFICIENT" if ok else "KEEP_MEASURING", "criteria": out,
                 "passed": int(sum(c["pass"] for c in out.values())), "total": len(out),
                 "meaning": "numerical sufficiency of the measurement; not a probability of correct material",
                 "probability_of_correct_material": None, "physical_accuracy_validated": False}
 
-    def evaluate_spectrum(self, spectrum, probe, position_m, *, warnings=(), untested=()):
+    def evaluate_spectrum(self, spectrum, probe, position_m, *, warnings=(), untested=(), identifiability=None):
         y, s = scaled_observations(spectrum)
         return self.evaluate(y, s, probe.design(position_m, spectrum.poses), spectrum.z_ohm.shape[2], warnings=warnings,
-                             untested=untested)
+                             untested=untested, identifiability=identifiability)
 
 
 def _distinct_poses(design, observations, sigma, channels, separation):
