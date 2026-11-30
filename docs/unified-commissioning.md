@@ -2,7 +2,7 @@
 
 No gate in this file has been passed. A cabled loop without a coil was measured once
 ([report](benchmarks/cabled-rf-loop.md)); it closes no gate, but it shows why H8 needs
-a multisine: at 0.005 to 0.02 of full scale the output of one board had odd-order products from -8 to -24 dBc. Each gate needs a named operator, a date, raw data and a
+a multisine: at 0.005 to 0.02 of full scale the outputs of two boards had odd-order products from -6 to -24 dBc. Each gate needs a named operator, a date, raw data and a
 signed result before the next one starts. Software never closes a gate by itself.
 
 ## Software still to be written before live use

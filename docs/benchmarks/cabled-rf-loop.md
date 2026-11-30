@@ -84,3 +84,27 @@ What follows for PRISM:
 - Stepped sine hides the error at 60 and 90 kHz, where the harmonics fall outside the band, and shows it at 12 kHz.
 - The evidence code refuses every one of these records, which is right. With 0.3 % as the limit, the worst line
   has to be below -50 dBc.
+
+## Transmitter swapped: board B sends
+
+The owner moved one Y leg from A OUT1 to B OUT1. Board B now transmits into its own IN1 and, through 30 dB, into
+the RTL-SDR; everything else is unchanged. On one board a tone also leaks inside from OUT1 to IN1, so the path was
+judged by the RTL-SDR, which has no such leak: its level is within 2 dB of the run with board A.
+
+| Quantity | Board A sends | Board B sends |
+|---|---|---|
+| clock, B IN1 against the transmitter | +11.01 ppm | 0.0000 ppm (same board) |
+| clock, RTL-SDR against the transmitter | -4.23 ppm | -15.25 ppm |
+| 12 kHz tone at 0.02, harmonics 2, 3, 5 | -45, -29, -32 dBc | -37, -33, -36 dBc |
+| multisine 29 MHz at 0.01, worst line, B IN1 and RTL-SDR | -31.3, -31.4 dBc | -28.6, -29.7 dBc |
+| low-band multisine, worst line at 0.005 / 0.01 / 0.02 | -7.8 / -15.9 / -23.9 dBc | -5.7 / -11.9 / -21.5 dBc |
+| PRISM odd-order evidence at 0.005 / 0.01 / 0.02 | 52 / 18 / 6.9 % | 74 / 37 / 9.9 % |
+| 20 strongest products, RTL-SDR against B IN1 | coherence 0.997 | coherence 0.998 |
+
+- The clocks close to their drift: -4.23 - 11.01 = -15.24 ppm (the low-band value, nearest in time; the 29 MHz run
+  hours earlier had +11.12), measured -15.25. With a shared clock the estimator reports zero.
+- Both transmit chains have the error, B somewhat more. So it is not a fault of one board. It is common to the
+  board type or to the application, and these data cannot tell which: sending the same waveforms with the stock
+  generator would.
+- In the low band the gain of B at 0.12 to 12 kHz is 10 to 15 percent below its gain at 90 kHz; for A all five
+  tones lie within 4 percent of that.
