@@ -5,6 +5,7 @@ from scipy.spatial.transform import Rotation
 from prism.analytic import synthetic_object
 from prism.coil_models import CoilGeometry, ProbeGeometry
 from prism.pulse import clamped_pulse_current
+from prism.relaxation_bounds import NONMAGNETIC, ObjectPrior, Quantity
 from prism.simulate import Bench, Front, bipolar_pulse_current, scan_poses
 from prism.td_mpt import assemble, rx_pole_factor
 from prism.td_signal import apply_gates, extract, log_gates
@@ -21,6 +22,14 @@ MONO_I = ProbeGeometry(CoilGeometry.filament(TX.mean_radius_m, 40), mono=True)
 BOUNDS = ((-.03, -.03, -.05), (.03, .03, .005))
 R_OBJ = Rotation.from_euler("zyx", [30, 20, -40], degrees=True).as_matrix()
 POS = np.array([.004, -.006, -.012])
+
+
+def sphere_prior(radius, sigma, **kw):
+    return ObjectPrior(Quantity.around(radius, .03, "calliper"), NONMAGNETIC, Quantity.around(sigma, .05, "meter"), **kw)
+
+
+# The synthetic specimen: the bound has to hold for its slowest rate and its amplitude.
+PRIOR = sphere_prior(.0085, 2e7)
 
 
 def truth(**kw):
