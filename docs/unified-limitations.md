@@ -7,7 +7,7 @@ twice. They reproduced every finding with their own scripts. The main ones and t
 
 | Finding | Fix |
 |---|---|
-| FD/TD conversion was wrong by up to 170 percent, inside its own "supported" band, for objects with relaxations slower than the window | slow candidates 2.5 decades below the sweep; absolute pulse spectra only when the decay is complete or a slowest rate is stated; otherwise refused |
+| FD/TD conversion was wrong by up to 170 percent, inside its own "supported" band, for objects with relaxations slower than the window | slow candidates 2.5 decades below the sweep; absolute pulse spectra refused unless a physics bound excludes slower terms (first version: when the decay looked complete; replaced, see below) |
 | The completeness check was made on the fitted model, which certified itself | made on the gates and on a wide fit |
 | The green indicator used a median, accepted repeated data and kept its streak after a failure | every axis point, distinct poses by field separation, repeat detection, streak reset |
 | The signal criterion was empty for three of four methods | evidence for every method, air records included, and a list of what cannot be tested |
@@ -19,16 +19,22 @@ twice. They reproduced every finding with their own scripts. The main ones and t
 
 ## Limits that remain
 
-1. **Nothing has been measured.** No coil, board, camera or specimen was used.
+1. **No MPT measurement exists.** No coil, camera or specimen was used. One
+   [cabled loop](benchmarks/cabled-rf-loop.md) between two boards was measured; it has no object
+   and forms no transfer impedance.
 2. **The stated uncertainty is not a total uncertainty.** It holds noise, rounding, time zero,
    position covariance and a residual factor. Coil model, pose, calibration and dipole errors are
    systematic. In the baseline benchmark they make the true error about 3 to 6 times the stated
    value for the FD family, and about 20 times for the strongest signals.
-3. **Pulse spectra.** Without a stated slowest rate the real part of a pulse-derived spectrum is
-   refused in most simulated runs at the default noise. That is a property of the data: fits with
-   and without slow relaxations describe the gates equally well. The imaginary part and the decay
-   itself are available. With a stated rate the result is only as good as that statement.
-   `slow_shift_bound` reports what a hidden slower term could do.
+3. **Pulse spectra.** Without a stated object the absolute spectrum of a pulse scan is always
+   refused. The earlier rule accepted it when the decay looked complete; that assumed unseen slow
+   relaxations were absent and was removed. With a stated object the result is only as good as
+   that statement. The data can refute a prior that is clearly wrong, not one that is
+   slightly wrong. The intervals hold noise only, so they understate the error wherever coil,
+   pose or calibration errors dominate. The bound assumes a linear isotropic material at constant
+   temperature; it is cautious by a factor of 4 to 130 for thin shapes.
+   A pulse cannot test that an object is nonmagnetic. The identifiability code had two rounds of
+   independent review; the fixes of the second were not reviewed again.
 4. **Pose error dominates.** See the benchmark. For the simulated geometry, 1 mm and 0.3 degrees
    cost about 17 percent and 3 mm and 0.5 degrees about 54 percent. The residual gate tripped in
    every such run.

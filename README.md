@@ -11,9 +11,9 @@ Initial focus: non-ferrous metal specimens (copper, brass, aluminium), stepped-s
 Four excitation methods in one offline pipeline: stepped sine, pulse induction, multisine and
 chirp. Implemented, tested and simulated on synthetic raw data. **Hardware-unverified.**
 
-- [Architecture](docs/unified-architecture.md) · [API](docs/unified-api.md) · [Commissioning gates](docs/unified-commissioning.md) · [Limitations and reviews](docs/unified-limitations.md) · [Literature](docs/unified-literature.md) · [Audit](docs/unified-audit.md)
+- [Architecture](docs/unified-architecture.md) · [Identifiability](docs/unified-identifiability.md) · [API](docs/unified-api.md) · [Commissioning gates](docs/unified-commissioning.md) · [Limitations and reviews](docs/unified-limitations.md) · [Literature](docs/unified-literature.md) · [Audit](docs/unified-audit.md)
 - [Benchmark report](docs/benchmarks/unified-benchmark.md): synthetic only, with a forward model that differs from the inverse; negative results included.
-- Dashboard: `python -m prism.scan_dashboard --unified`, then http://127.0.0.1:8765/unified. Green means nine explicit sufficiency criteria hold. It is not a probability that the material is right.
+- Dashboard: `python -m prism.scan_dashboard --unified`, then http://127.0.0.1:8765/unified. Green means ten explicit sufficiency criteria hold. It is not a probability that the material is right.
 - Physics-based optimisation with an online surrogate. No trained model. In the benchmark the Bayesian search beats random search but not the deterministic baseline.
 - Live waveform use is refused in code. See the commissioning gates.
 

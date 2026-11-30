@@ -52,6 +52,7 @@ MPTResult                prism.unified (one type for FD, TD, MS, CH, FEM, REF)
 | P5 | `chirp` | `fd_inversion` |
 | P6 | `waveform_model`, `waveform_optimizer` | `multisine`, `chirp`, `pulse` |
 | P7 | `unified` | all engines |
+| Identifiability | `relaxation_bounds`, `identifiability` | `analytic`, `dsrf`, `fem_reference`; used by `unified`, `waveform_model`, `physics_validator`, `sufficiency` |
 | P8 | `unified_benchmark` | all engines |
 | P9 | `sufficiency`, `unified_session`, `unified_page`, `scan_dashboard` | `physics_validator` |
 | P10 | `waveform_contracts`, `mock_waveform_server`, `spatial_adapter`, `unified_integration`, `reference_library` | `experiment.read_tool_result`, `hardware_session.StopController`, `continuous_fusion` |
@@ -68,13 +69,11 @@ nonmagnetic object). The code raises rather than assuming it.
 
 **Slow relaxations.** A relaxation slower than the last gate is almost invisible in the decay
 and still shifts the real spectrum by its whole amplitude. Pulse data often fit equally well
-with and without such terms. The absolute spectrum of a pulse measurement therefore exists
-only if (a) the late slope of the gates times time reaches 2, and a wide fit gives slow terms
-at most a 25 percent share, or (b) the operator states a slowest rate from prior knowledge
-(`slowest_rate_rad_s`). Otherwise `to_fd` raises. The assumption is written into the result,
-and `slow_shift_bound` gives a profile-likelihood bound on what a hidden slower term could do.
-The imaginary part needs none of this (`imaginary_from_decay`). In the frequency direction the
-relaxation grid reaches 2.5 decades below the sweep, so a known DC limit is not forced onto
+with and without such terms, so they are never taken to be absent because they were not seen.
+Only a physics bound from the stated object excludes them, and only while the data do not
+contradict it. Otherwise `to_fd` raises. Observable, unobservable and excluded ranges are
+reported separately: [identifiability](unified-identifiability.md). In the frequency direction
+the relaxation grid reaches 2.5 decades below the sweep, so a known DC limit is not forced onto
 in-band terms.
 
 **Stated uncertainty.** It contains receiver noise, undithered rounding, time-zero resolution,

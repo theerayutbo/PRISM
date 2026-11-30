@@ -31,9 +31,10 @@ result = process(scan, ex, probe, position_m=r_object, calibration={f_hz: comple
 - `air_after` records need an explicit `max_air_drift` (ohm, or volts at the coil for TD-MPT).
 - `result.quality["signal_evidence"]` lists warnings per record and what the method cannot
   test. `result.quality["relaxation"]["ok"]` must be true before any conversion.
-- TD-MPT: `result.quality["decay_complete"]` must be true before an absolute spectrum exists.
-  Put `slowest_rate_rad_s` in the design to state a lower bound on the relaxation rates.
-  `imaginary_from_decay` and `slow_shift_bound` work without it.
+- `object_prior=ObjectPrior(...)` states size, permeability and conductivity limits with their
+  sources. A pulse result has no absolute spectrum without it: see
+  [identifiability](unified-identifiability.md). `to_fd_interval` gives the interval over every
+  relaxation the prior allows. `slowest_rate_rad_s` was removed and raises.
 
 ## The four excitations
 
@@ -49,10 +50,24 @@ result = process(scan, ex, probe, position_m=r_object, calibration={f_hz: comple
 ```python
 from prism.dsrf import fit_fd, fd_to_td, td_to_fd, fit_tensor_fd, eigen_report
 decay, fit, supported = fd_to_td(omega, lam, t)             # scalar principal value
-back = td_to_fd(t, decay, omega, dc_limit=0.0, fast_amplitude_bound=...)
-back["supported"], back["supported_imag"], back["decay_complete"], back["not_identifiable"]
+back = td_to_fd(t, decay, omega, dc_limit=0.0, bounds=rate_bounds(prior))   # nothing supported without bounds
+back["supported"], back["supported_imag"], back["intervals"], back["not_identifiable"]
 tensor_fit = fit_tensor_fd(omega, tensors, sigma=std, dc_limit=0)
 eigen_report(tensors)["common_frame_supported"]
+```
+
+## Identifiability
+
+```python
+from prism.relaxation_bounds import NONMAGNETIC, ObjectPrior, Quantity, rate_bounds
+prior = ObjectPrior(Quantity.around(0.008, 0.03, "calliper"), NONMAGNETIC, Quantity.around(2e7, 0.05, "eddy meter"))
+r = process(scan, ex, probe, position_m=p, dc_limit=0, object_prior=prior)
+q = r.quality["identifiability"]
+q["ranges"]["observable"], q["ranges"]["unobservable_slow"], q["status"], q["recommendations"]
+from prism.physics_validator import validate_relaxation
+validate_relaxation(r)["blocking"]
+from prism.unified import combined_assessment
+assessment, more = combined_assessment([pulse_result, low_frequency_result])
 ```
 
 ## Finite pulses
@@ -74,8 +89,9 @@ bo = bayesian_optimise(scene, budget=120, seed=0)          # online surrogate, n
 benchmark(scene)                                           # matched evaluations, no verdict
 ```
 
-`AdaptivePlanner.status()` returns `MEASURE`, `STOP_SUFFICIENT` or `STOP_BUDGET` with the
-predicted error. The prediction comes from the model, not from data.
+Put `object_prior` into the `Scene` to add the identifiability term and longer pulses.
+`AdaptivePlanner.status()` returns `MEASURE`, `ADD_MEASUREMENT`, `STOP_SUFFICIENT` or
+`STOP_BUDGET` with the predicted error; `followups()` lists what to add and its predicted effect. The prediction comes from the model, not from data.
 
 ## Comparing and matching
 
@@ -91,7 +107,7 @@ clears mesh and domain flags.
 | Command | Purpose |
 |---|---|
 | `python -m prism.unified_benchmark --output-dir D [--quick] [--mpt-calculator P]` | synthetic benchmark and gates |
-| `python -m prism.scan_dashboard --unified` | dashboard at `/unified`, existing view at `/` |
+| `python -m prism.scan_dashboard --unified [--unified-object-prior prior.json]` | dashboard at `/unified`, existing view at `/` |
 | `python -m prism.unified_integration --output-dir D --spatial-python P` | cross-process MCP mock |
 | `python -m prism.reference_library --mpt-calculator P --output-dir D` | references and FD-to-TD |
 
