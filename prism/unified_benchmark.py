@@ -34,10 +34,11 @@ from .conventions import pack
 from .fem_reference import interpolator, scale_sweep, upstream_validation_sweeps
 from .multisine import design
 from .pulse import clamped_pulse_current
+from .relaxation_bounds import NONMAGNETIC, ObjectPrior, Quantity
 from .simulate import Bench, Front, isotropic, perturb_poses, scan_poses
 from .stepped_sine import Tone
-from .unified import (Excitation, METHODS, MPTResult, acquisition_time, compare, from_fem, ideal_calibration,
-                      process, rotate_result, simulate_scan, to_fd, to_td)
+from .unified import (DIAGONAL, Excitation, METHODS, MPTResult, acquisition_time, combined_assessment, compare, from_fem,
+                      ideal_calibration, process, rotate_result, simulate_scan, to_fd, to_fd_interval, to_td)
 
 FS = 125e6/128
 NS = 16384
@@ -96,6 +97,21 @@ def objects(fem_root=None):
         out["fem_dualbar"] = Truth(lambda w: rot@fem(w)@rot.T, result.model.td,
                                    "MPT-Calculator sweep, scaled and rotated, last row held above 2 MHz", result)
     return out
+
+
+# Enclosing radius (m) and conductivity (S/m) an operator could state for each object. The
+# closed-form per-axis objects are not bodies; their radii enclose the slowest axis and the
+# total amplitude, which is what the bound needs.
+STATED = {"analytic_sphere": (.007, 3e7), "synthetic_anisotropic": (.008, 2e7), "synthetic_rotating_axes": (.0092, 2e7),
+          "slow_copper_sphere": (.014, 5.8e7), "fem_dualbar": (.00985, 1.25e7)}
+
+
+def object_prior(name, *, size_scale=1.0, conductivity=True):
+    """Prior with 5 percent size and 10 percent conductivity uncertainty, nonmagnetic."""
+    a, s = STATED[name]
+    return ObjectPrior(Quantity.around(a*size_scale, .05, "calliper, synthetic"), NONMAGNETIC,
+                       Quantity.around(s, .10, "eddy-current meter, synthetic") if conductivity else None,
+                       shape=name)
 
 
 def pulse_current(width_s=200e-6, drive_v=1.25):
@@ -158,7 +174,10 @@ SCENARIOS = {
     "pulse_width_100us": {"pulse_width_s": 100e-6, "only": "TD-MPT"},
     "pulse_width_400us": {"pulse_width_s": 400e-6, "only": "TD-MPT"},
     "pulse_width_uncorrected": {"uncorrected": True, "only": "TD-MPT"},
-    "td_known_slowest_rate": {"slowest_rate": 5e3, "only": "TD-MPT"},
+    "td_object_prior": {"prior": {}, "only": "TD-MPT"},
+    "td_object_prior_matched_model": {"prior": {}, "inverse": "forward", "only": "TD-MPT"},
+    "td_prior_size_only": {"prior": {"conductivity": False}, "only": "TD-MPT"},
+    "td_prior_half_size": {"prior": {"size_scale": .5}, "only": "TD-MPT"},
     "td_unmodelled_rx_coil": {"bench": {"td_rx_coil": True}, "only": "TD-MPT"},
     "rank_deficient_line_scan": {"poses": "line", "expect": "refusal"},
 }
@@ -173,7 +192,7 @@ def scenario_poses(name, n, seed):
     return scan_poses(n, seed=100+seed)
 
 
-def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0):
+def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0, name="synthetic_anisotropic"):
     """One simulated measurement. Returns metrics or {"refused": reason}."""
     cfg = SCENARIOS[scenario]
     ex, periods = excitation(method, amplitude=amplitude, pulse_width_s=cfg.get("pulse_width_s", 200e-6))
@@ -199,8 +218,6 @@ def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0):
     else:
         # The inverse takes the pulse from the recorded current channel.
         d = dict(ex.design, current="measured", rx_pole_hz=cfg.get("calibrate_as", bench.front.rx_bandwidth_hz))
-        if "slowest_rate" in cfg:
-            d["slowest_rate_rad_s"] = cfg["slowest_rate"]
         if cfg.get("uncorrected"):
             # What a user gets by treating the pulse as an ideal step-off.
             d["current"] = pulse_current(5e-3, 1.25*amplitude)
@@ -208,6 +225,8 @@ def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0):
     kw = {"position_m": POSITION+np.array(cfg.get("position_offset", (0, 0, 0)))}
     if cfg.get("unknown_position"):
         kw = {"bounds": ((-.03, -.03, -.05), (.03, .03, .005))}
+    if "prior" in cfg:
+        kw["object_prior"] = object_prior(name, **cfg["prior"])
     t0 = time.perf_counter()
     try:
         r = process(scan, ex, probe, calibration=cal, dc_limit=0, saturation_v=.99, max_condition=500., **kw)
@@ -231,6 +250,7 @@ def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0):
         out[f"{tag}_tensor_error"] = c["median_relative_tensor_error"]
         out[f"{tag}_eigen_nrmse_pct"] = float(np.max(c["eigenvalue_nrmse_percent"]))
     out["conversion_refused"] = refused
+    out.update(identifiability(r, obj))
     if r.domain == "td":
         from .unified import imaginary_from_decay
         ref = obj(2*np.pi*FD_EVAL)
@@ -257,6 +277,71 @@ def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0):
     return out
 
 
+def identifiability(r, obj):
+    """What the result claims, and whether the truth lies inside its intervals."""
+    q = r.quality.get("identifiability")
+    if q is None:
+        return {}
+    rg = q["ranges"]
+    w = 2*np.pi*FD_EVAL[::4]
+    iv, ref = to_fd_interval(r, FD_EVAL[::4]), obj(w)
+    inside, width = [], []
+    for i, k in enumerate(DIAGONAL):
+        c, v = iv[k]["real"], ref[:, i, i].real
+        inside += list((c.low <= v) & (v <= c.high))
+        width += list(c.half_width/np.abs(ref[:, i, i]))
+    extra = {}
+    if r.domain == "td":
+        try:
+            m, ok = to_fd(r, FD_EVAL)
+            full = obj(2*np.pi*FD_EVAL)
+            extra["identified_fd_fraction"] = float(ok.mean())
+            if ok.any():
+                extra["identified_fd_error"] = float(np.median(
+                    (np.linalg.norm(m-full, axis=(1, 2))/np.linalg.norm(full, axis=(1, 2)))[ok]))
+        except ValueError:
+            extra["identified_fd_fraction"] = 0.0
+    return {**extra, "absolute_status": q["status"].get("absolute_real"), "prior_contradicted": bool(q["prior_test"].get("contradicted")),
+            "observable_low_rad_s": None if rg["observable"] is None else rg["observable"][0],
+            "unobservable_slow": rg["unobservable_slow"], "interval_covers_truth": float(np.mean(inside)),
+            "interval_relative_half_width": float(np.median(width)) if np.isfinite(width).all() else None}
+
+
+def low_frequency_design(tones=6, lo=110., hi=1800.):
+    """Multisine below the pulse window; a slower clock keeps the tones distinct."""
+    return Excitation("MS-MPT", design(np.geomspace(lo, hi, tones), sample_rate_hz=FS/8, samples=NS, peak_v=1.0, seed=2)), 4
+
+
+def followup_case(obj, name, *, seed=0, n_poses=14):
+    """Pulse scan plus the recommended low-frequency multisine, fitted jointly."""
+    ex, periods = excitation("TD-MPT")
+    poses = scan_poses(n_poses, seed=100+seed)
+    td = process(simulate_scan(make_bench("TD-MPT"), ex, obj, POSITION, poses, periods=periods, seed=seed),
+                 Excitation("TD-MPT", dict(ex.design, current="measured")), FORWARD, position_m=POSITION, dc_limit=0,
+                 saturation_v=.99, object_prior=object_prior(name))
+    ex2, per2 = low_frequency_design()
+    b = make_bench("MS-MPT")
+    b = replace(b, front=replace(b.front, sample_rate_hz=FS/8))
+    ms = process(simulate_scan(b, ex2, obj, POSITION, poses, periods=per2, seed=seed+1), ex2, FORWARD, position_m=POSITION,
+                 calibration=ideal_calibration(b, ex2.design.frequency_hz), saturation_v=.99)
+    out = {"recommended": [x["kind"] for x in td.quality["identifiability"]["recommendations"]],
+           "pulse_only_absolute": td.quality["absolute_identified"],
+           "pulse_only_slow_range": td.quality["identifiability"]["ranges"]["unobservable_slow"]}
+    w = np.geomspace(2*np.pi*150, 2*np.pi*1.6e4, 9)
+    for tag, prior in (("joint_no_prior", None), ("joint_with_prior", object_prior(name))):
+        a, _ = combined_assessment([td, ms], object_prior=prior, omega=w)
+        ref = obj(w)
+        cov, err = [], []
+        for i, k in enumerate(DIAGONAL):
+            c = a.curves[k]["real"]
+            cov += list((c.low <= ref[:, i, i].real) & (ref[:, i, i].real <= c.high))
+            err += list(np.abs(c.best-ref[:, i, i].real)/np.abs(ref[:, i, i]))
+        out[tag] = {"status": a.status.get("absolute_real"), "band_rad_s": a.bands.get("absolute_real"),
+                    "observable_rad_s": a.ranges.observable, "unobservable_slow": a.ranges.unobservable_slow,
+                    "median_real_error": float(np.median(err)), "interval_covers_truth": float(np.mean(cov))}
+    return out
+
+
 def to_vector(r):
     m = pack(to_fd(r, FD_EVAL)[0])
     return np.concatenate([m.real.ravel(), m.imag.ravel()])
@@ -273,7 +358,9 @@ def resample(r, domain, ax):
     m, ok = to_fd(r, ax) if domain == "fd" else to_td(r, ax)
     if not ok.all():
         lo, hi = r.band
-        raise ValueError(f"evaluation axis outside the supported band {lo:.4g} to {hi:.4g} rad/s")
+        band = r.quality.get("absolute_band_rad_s") if domain == "fd" and r.domain == "td" else None
+        raise ValueError(f"evaluation axis outside the supported band {lo:.4g} to {hi:.4g} rad/s"
+                         + ("" if band is None else f" (identified {band[0]:.4g} to {band[1]:.4g})"))
     return MPTResult(r.method, domain, ax, m, None, r.frame_id, model=r.model, dc_limit=r.dc_limit)
 
 
@@ -291,7 +378,8 @@ RESIDUAL_LIMIT = 2.0        # same limit as the sufficiency gate
 NUMERIC = ("fd_tensor_error", "td_tensor_error", "native_tensor_error", "fd_eigen_nrmse_pct", "td_eigen_nrmse_pct",
            "native_eigen_nrmse_pct", "condition", "stated_relative_std", "error_over_stated_std", "acquisition_s",
            "compute_s", "energy_j", "position_error_mm", "max_normalized_rms",
-           "fd_imag_error")
+           "fd_imag_error", "interval_covers_truth", "interval_relative_half_width", "observable_low_rad_s",
+           "identified_fd_fraction", "identified_fd_error")
 
 
 def summarise(rows):
@@ -300,9 +388,13 @@ def summarise(rows):
            "refusal_reasons": sorted({r["refused"] for r in rows if "refused" in r})}
     out["residual_flagged"] = int(sum(r["max_normalized_rms"] > RESIDUAL_LIMIT for r in ok))
     for k in NUMERIC:
-        v = [r[k] for r in ok if k in r]
+        v = [r[k] for r in ok if r.get(k) is not None]
         if v:
             out[k] = float(np.median(v))
+    st = [r["absolute_status"] for r in ok if "absolute_status" in r]
+    if st:
+        out["absolute_status"] = {k: st.count(k) for k in sorted(set(filter(None, st)))}
+        out["prior_contradicted"] = int(sum(r["prior_contradicted"] for r in ok if "absolute_status" in r))
     out["signal_warnings"] = sorted({w for r in ok for w in r["signal_warnings"]})
     out["conversion_refused"] = int(sum(bool(r["conversion_refused"]) for r in ok))
     out["conversion_reasons"] = sorted({w for r in ok for w in r["conversion_refused"]})
@@ -415,18 +507,20 @@ def run(*, quick=False, fem_root=None, progress=lambda m: print(m, flush=True)):
     if quick:
         objs = {k: v for k, v in objs.items() if k in {"synthetic_anisotropic", "slow_copper_sphere"}}
     scen = ["baseline", "matched_model", "noise_x10", "phase_error_2deg", "unknown_position", "pulse_width_uncorrected",
-            "td_known_slowest_rate", "rank_deficient_line_scan"] if quick else list(SCENARIOS)
+            "td_object_prior", "td_object_prior_matched_model", "td_prior_half_size", "rank_deficient_line_scan"] if quick else list(SCENARIOS)
     t0 = time.time()
     table = {}
     for oname, obj in objs.items():
         table[oname] = {}
-        names = scen if oname == "synthetic_anisotropic" else [s for s in ("baseline", "matched_model") if s in scen][:1 if quick else 2]
+        names = scen if oname == "synthetic_anisotropic" else [
+            s for s in ("baseline", "td_object_prior") + (() if quick else ("matched_model", "td_object_prior_matched_model"))
+            if s in scen]
         for s in names:
             table[oname][s] = {}
             for m in EXCITED:
                 if SCENARIOS[s].get("only", m) != m:
                     continue
-                table[oname][s][m] = summarise([run_case(m, obj, s, seed=q, n_poses=n) for q in seeds])
+                table[oname][s][m] = summarise([run_case(m, obj, s, seed=q, n_poses=n, name=oname) for q in seeds])
         progress(f"{oname}: {time.time()-t0:.0f} s")
     main_obj = objs["synthetic_anisotropic"]
     out = {"schema_version": "1.0", "prism_version": __version__, "synthetic_only": True,
@@ -436,6 +530,9 @@ def run(*, quick=False, fem_root=None, progress=lambda m: print(m, flush=True)):
            "assumptions": {"noise_v_per_rthz": 5e-9, "drive_peak_v": 1.0, "pulse_drive_v": 1.25,
                            "position_m": POSITION.tolist(), "time_per_record_s": 0.2},
            "scenarios": table}
+    out["followup"] = [followup_case(objs["slow_copper_sphere"], "slow_copper_sphere", seed=q, n_poses=n)
+                       for q in seeds[:1 if quick else None]]
+    progress(f"follow-up: {time.time()-t0:.0f} s")
     out["matched_time_and_energy"] = matched_energy(main_obj, seeds=seeds, n_poses=n, target_j=2e-4)
     progress(f"matched energy: {time.time()-t0:.0f} s")
     try:
@@ -476,6 +573,22 @@ def gates(out):
             and all(x.startswith("fd: ") for x in slow["TD-MPT"]["conversion_reasons"]))
         g["slow_object_fd_to_td_is_accurate"] = all(slow[m].get("td_tensor_error", 1) < .05
                                                     for m in ("FD-MPT", "MS-MPT", "CH-MPT"))
+    g["pulse_without_prior_reports_no_absolute_spectrum"] = all(
+        scen["baseline"]["TD-MPT"].get("identified_fd_fraction", 1) == 0 for scen in out["scenarios"].values())
+    with_prior = rows["td_object_prior_matched_model"]["TD-MPT"]
+    g["pulse_with_prior_identified_part_below_8pct"] = (with_prior.get("identified_fd_fraction", 0) >= .5
+                                                        and with_prior.get("identified_fd_error", 1) < .08)
+    g["pulse_with_prior_interval_covers_truth"] = with_prior.get("interval_covers_truth", 0) >= .8
+    wrong = rows["td_prior_half_size"]["TD-MPT"]
+    g["wrong_prior_is_contradicted_and_refused"] = (wrong.get("prior_contradicted") == wrong["runs"]
+                                                    and wrong.get("identified_fd_fraction", 1) == 0)
+    if "slow_copper_sphere" in out["scenarios"]:
+        g["slow_object_with_prior_still_refused"] = (
+            out["scenarios"]["slow_copper_sphere"]["td_object_prior"]["TD-MPT"].get("identified_fd_fraction", 1) == 0)
+    g["low_frequency_followup_resolves_slow_object"] = all(
+        not x["pulse_only_absolute"] and "low_frequency_multisine" in x["recommended"]
+        and x["joint_no_prior"]["band_rad_s"] is not None and x["joint_no_prior"]["median_real_error"] < .03
+        for x in out["followup"])
     g["phase_error_hurts_fd_family"] = all(rows["phase_error_2deg"][m]["native_tensor_error"]
                                            > rows["baseline"][m]["native_tensor_error"] for m in EXCITED[:1]+EXCITED[2:])
     return {k: bool(v) for k, v in g.items()}
@@ -515,6 +628,17 @@ def markdown(out):
                                                         f"({r['conversion_reasons'][0][:70]})")
                 if "fd_imag_error" in r:
                     note = (note+"; " if note else "")+f"Im-only FD error {100*r['fd_imag_error']:.2f} %"
+                if r.get("absolute_status") and m == "TD-MPT":
+                    note = (note+"; " if note else "")+"absolute spectrum " + ", ".join(
+                        f"{k.replace('_', ' ')} {n}/{r['runs']}" for k, n in r["absolute_status"].items())
+                    if r.get("identified_fd_error") is not None:
+                        note += (f", identified part of the band {100*r['identified_fd_fraction']:.0f} %, error there "
+                                 f"{100*r['identified_fd_error']:.2f} %")
+                    if r.get("prior_contradicted"):
+                        note += f", prior contradicted {r['prior_contradicted']}/{r['runs']}"
+                    if r.get("interval_relative_half_width") is not None:
+                        note += (f", Re interval ±{100*r['interval_relative_half_width']:.1f} % covers truth "
+                                 f"{100*r['interval_covers_truth']:.0f} %")
                 if "position_error_mm" in r:
                     note = (note+"; " if note else "")+(f"position error {r['position_error_mm']:.2f} mm, "
                                                         f"identifiable {r['position_identifiable_runs']}/{r['runs']}")
@@ -526,6 +650,20 @@ def markdown(out):
                              _fmt(r.get("repeatability"), True), _fmt(r.get("acquisition_s")), _fmt(r.get("compute_s")),
                              _fmt(r.get("energy_j")), f"{r['refused']}/{r['runs']}", note])+" |")
             lines.append("")
+    lines += ["## Identifiability: follow-up measurement", "", "Slow copper sphere (slowest rate "
+              "below the pulse window). Pulse alone, then pulse and a low-frequency multisine fitted jointly. Ranges in "
+              "rad/s. `covers` is the fraction of true Re values inside the interval; it can fall below 95 % where pose and "
+              "field errors, which the intervals exclude, are larger than noise.", "",
+              "| Seed | pulse alone, possible but unobservable | joint, prior | status | band | observable | Re error % | covers % |",
+              "|---|---|---|---|---|---|---|---|"]
+    for q, x in enumerate(out.get("followup", [])):
+        for tag in ("joint_no_prior", "joint_with_prior"):
+            j = x[tag]
+            span = lambda v: "none" if v is None else " to ".join(_fmt(i) if i is not None and np.isfinite(i) else "inf" for i in v)     # noqa: E731
+            lines.append(f"| {q} | {span(x['pulse_only_slow_range'])} | {'stated' if 'with' in tag else 'none'} | "
+                         f"{(j['status'] or '–').replace('_', ' ')} | {span(j['band_rad_s'])} | {span(j['observable_rad_s'])} | "
+                         f"{_fmt(j['median_real_error'], True)} | {100*j['interval_covers_truth']:.0f} |")
+    lines.append("")
     lines += ["## Matched time and matched copper loss", "", "Drive scaled so that every method dissipates the same energy "
               "in the coil per pose. Geometry, poses and evaluation band are identical.", "",
               "| Method | drive scale | FD % | TD % | NRMSE % | energy J | acquisition s |", "|---|---|---|---|---|---|---|"]
@@ -552,6 +690,18 @@ def markdown(out):
                          f"{np.mean(o['compute_s'][m]):.2f} |")
         lines += ["", f"Bayesian optimisation beat random search in {o['bo_wins_vs_random']}/{len(o['seeds'])} seeds and the "
                   f"deterministic baseline in {o['bo_wins_vs_baseline']}/{len(o['seeds'])} seeds."]
+    if "optimiser_identifiability" in out:
+        o = out["optimiser_identifiability"]
+        lines += ["", "## Pulse design with and without an object prior", "", f"14 mm copper sphere. Scope: {o['scope']}. "
+                  "`half width` is the relative half width of Re M for the slowest object the prior allows.", "",
+                  "| Design | width ms | samples | half width % | possible but unobservable rad/s | status | s per pose |",
+                  "|---|---|---|---|---|---|---|"]
+        for tag in ("without_prior", "with_prior"):
+            r = o[tag]
+            sl = r["unobservable_slow_rad_s"]
+            lines.append(f"| {tag.replace('_', ' ')} | {1e3*r['params']['width_s']:.3g} | {r['params']['samples']:.0f} | "
+                         f"{100*r['predicted_half_width']:.1f} | {'none' if sl is None else ' to '.join(_fmt(v) for v in sl)} | "
+                         f"{(r['status'] or '–').replace('_', ' ')} | {r['time_s_per_pose']:.2g} |")
     base = out["scenarios"]["synthetic_anisotropic"]["baseline"] if "synthetic_anisotropic" in out["scenarios"] else {}
     lines += ["", "## Reported, not gated", "",
               "Baseline error over stated noise-only std: "
@@ -584,6 +734,29 @@ def optimiser_benchmark(*, budget, seeds):
     return benchmark(scene, budget=budget, seeds=seeds)
 
 
+def optimiser_identifiability(*, budget):
+    """Pulse design with and without an object prior, judged by the same predicted half width."""
+    from .waveform_model import Constraints, Scene, absolute_half_width, entry_from_spectrum, predict, predicted_assessment
+    from .waveform_optimizer import deterministic_baseline
+    zeta = np.logspace(2.0, 6.5, 14)
+    w = np.geomspace(1e2, 1e7, 80)
+    lib = tuple(entry_from_spectrum(m, m, w, sphere_spectrum(w, .014, s)[:, None, None]*np.eye(3), zeta)
+                for m, s in (("copper", 58e6), ("aluminium", 35e6), ("brass", 15e6)))
+    scene = Scene(INVERSE, PAIR, scan_poses(8), POSITION, zeta, lib, constraints=Constraints(max_drive_v=1.))
+    stated = replace(scene, object_prior=object_prior("slow_copper_sphere"))
+    out = {}
+    for tag, sc in (("without_prior", scene), ("with_prior", stated)):
+        r = deterministic_baseline(sc, kinds=("pulse",), budget=budget)
+        p = predict(stated, r["candidate"])
+        a = predicted_assessment(stated, [(p, stated.poses)])
+        out[tag] = {"params": {k: float(v) for k, v in r["candidate"].params.items()},
+                    "predicted_half_width": absolute_half_width(stated, [(p, stated.poses)]),
+                    "unobservable_slow_rad_s": a.ranges.unobservable_slow, "status": a.status.get("absolute_real"),
+                    "time_s_per_pose": p.time_s}
+    out["scope"] = "predicted on the physics model, best case"
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output-dir", required=True)
@@ -594,6 +767,7 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     out = run(quick=a.quick, fem_root=a.mpt_calculator)
     out["optimiser"] = optimiser_benchmark(budget=40 if a.quick else 120, seeds=(0, 1) if a.quick else (0, 1, 2, 3, 4))
+    out["optimiser_identifiability"] = optimiser_identifiability(budget=30 if a.quick else 80)
     (root/"unified-benchmark.json").write_text(json.dumps(clean(out), indent=1, allow_nan=False))
     (root/"unified-benchmark.md").write_text(markdown(out))
     bad = [k for k, v in out["gates"].items() if not v]

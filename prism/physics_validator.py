@@ -110,3 +110,80 @@ def recommend_pose(a,sigma,candidate_rows,candidate_sigma):
         scores.append({"candidate_index":i,"rank":rank,
                        "weakest_observable_singular_value":float(s[rank-1]) if rank else 0.0})
     return sorted(scores,key=lambda x:(x["rank"],x["weakest_observable_singular_value"]),reverse=True)
+
+
+# ---------------------------------------------------------------- relaxation physics
+
+RELAXATION_FLAGS = {
+    "IDENTIFIABILITY_NOT_ASSESSED": "no identifiability assessment is attached to the result",
+    "UNBOUNDED_SLOW_RELAXATION": "pulse data without a physics bound: slower relaxations cannot be excluded",
+    "PRIOR_CONTRADICTED": "the data need relaxations slower or larger than the stated object allows",
+    "UNOBSERVABLE_SLOW_RANGE": "physically possible relaxations would not have been seen",
+    "SLOWEST_MODE_UNSEEN": "the slowest mode of the stated object lies below the observable range",
+    "ABSOLUTE_SPECTRUM_UNIDENTIFIED": "the absolute spectrum is not identified in any part of the band",
+    "AMPLITUDE_ABOVE_BOUND": "a fitted principal amplitude exceeds that of the enclosing sphere",
+    "TERMS_OUTSIDE_PHYSICS": "fitted terms are slower than the physics bound allows",
+    "TERMS_NOT_RECONSTRUCTED": "the model holds terms outside the observable range; they are not measurements",
+    "FEM_BANK_BELOW_BOUND": "a reference object relaxes slower than its own enclosing sphere: check geometry or sweep",
+    "FEM_BANK_DISAGREES": "the FEM bank and the stated inner sphere do not overlap",
+}
+RELAXATION_BLOCKING = {"IDENTIFIABILITY_NOT_ASSESSED", "UNBOUNDED_SLOW_RELAXATION", "PRIOR_CONTRADICTED",
+                       "ABSOLUTE_SPECTRUM_UNIDENTIFIED", "AMPLITUDE_ABOVE_BOUND", "TERMS_OUTSIDE_PHYSICS"}
+
+
+def validate_relaxation(result,*,amplitude_margin=0.05,significant=0.02):
+    """Check a unified result against the physics of eddy-current relaxations.
+
+    Reports flags, the observable and unobservable ranges and what to measure next.
+    `passed` means no blocking flag: the reported absolute quantities are identified
+    under the stated assumptions. It does not certify physical accuracy.
+    """
+    q=result.quality.get("identifiability")
+    if q is None:
+        return {"passed":False,"flags":["IDENTIFIABILITY_NOT_ASSESSED"],"blocking":["IDENTIFIABILITY_NOT_ASSESSED"],
+                "meaning":{"IDENTIFIABILITY_NOT_ASSESSED":RELAXATION_FLAGS["IDENTIFIABILITY_NOT_ASSESSED"]},
+                "ranges":None,"recommendations":[],"physical_accuracy_validated":False}
+    r,b=q["ranges"],q["bounds"]
+    flags=[]
+    if result.domain=="td" and r["excluded_slow_below"] is None:
+        flags.append("UNBOUNDED_SLOW_RELAXATION")
+    if q["prior_test"].get("contradicted"):
+        flags.append("PRIOR_CONTRADICTED")
+    if r["unobservable_slow"] is not None:
+        flags.append("UNOBSERVABLE_SLOW_RANGE")
+    if b is not None and b["upper_hard"] is not None and r["observable"] is not None and b["upper_hard"]<r["observable"][0]:
+        flags.append("SLOWEST_MODE_UNSEEN")
+    if not result.quality.get("absolute_identified"):
+        flags.append("ABSOLUTE_SPECTRUM_UNIDENTIFIED")
+    if result.model is not None:
+        c=np.asarray(result.model.C)
+        z=np.asarray(result.model.zeta)
+        size=np.linalg.norm(c,axis=(1,2))
+        total=max(float(size.sum()),1e-300)
+        if b is not None:
+            top=float(np.linalg.eigvalsh(c.sum(0))[-1])
+            # Noise and scale errors are allowed for by the margin and the stated std.
+            if result.domain=="fd" and result.component_std is not None:
+                top-=3*float(np.max(result.component_std))
+            if top>b["amplitude_max_m3"]*(1+amplitude_margin):
+                flags.append("AMPLITUDE_ABOVE_BOUND")
+            slow=z<b["lower"]*.95
+            if r["excluded_slow_below"] is not None and size[slow].sum()>significant*total and result.domain=="td":
+                flags.append("TERMS_OUTSIDE_PHYSICS")
+        if r["observable"] is not None:
+            out=(z<r["observable"][0]*.999)|(z>r["observable"][1]*1.001)
+        else:
+            out=np.ones(len(z),bool)
+        if size[out].sum()>significant*total:
+            flags.append("TERMS_NOT_RECONSTRUCTED")
+    if b is not None:
+        fem=b.get("fem") or {}
+        if any(x["status"]=="USED" and not x["respects_physics_bound"] for x in fem.get("cases",[])):
+            flags.append("FEM_BANK_BELOW_BOUND")
+        env=(b.get("plausible_slowest") or {})
+        if env.get("fem_note"):
+            flags.append("FEM_BANK_DISAGREES")
+    block=[f for f in flags if f in RELAXATION_BLOCKING]
+    return {"passed":not block,"flags":flags,"blocking":block,"meaning":{f:RELAXATION_FLAGS[f] for f in flags},
+            "ranges":{k:r[k] for k in ("observable","unobservable_slow","unobservable_fast","excluded_slow_below")},
+            "recommendations":q["recommendations"],"physical_accuracy_validated":False}

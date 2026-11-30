@@ -13,6 +13,7 @@ import pytest
 
 from prism.simulate import scan_poses
 from prism.sufficiency import CRITERIA, SufficiencyGate, direction_coverage
+from prism.unified_benchmark import object_prior
 from prism.unified_page import HTML
 from prism.unified_session import SELECTIONS, SessionRunner, UnifiedSession
 from .td_case import INVERSE, POS
@@ -155,14 +156,17 @@ def test_invalid_gate_settings():
 
 @pytest.mark.parametrize("waveform", ["multisine", "pulse"])
 def test_session_reaches_sufficiency_and_fills_every_panel(waveform):
-    s = UnifiedSession(waveform=waveform, slowest_rate_rad_s=3000.)
+    s = UnifiedSession(waveform=waveform, object_prior=object_prior("synthetic_anisotropic"))
     first = s.snapshot()
     assert first["sufficiency"] is None and first["recommendation"]["advisory_only"]
     while s.step():
         pass
     st = s.snapshot()
     assert st["decision"]["action"] == "STOP_SUFFICIENT" and st["sufficiency"]["sufficient"] and st["terminal"]
-    assert {"tx", "rx", "spectrum", "mpt", "decay", "dsrf", "reference", "uncertainty"} <= set(st["panels"])
+    assert {"tx", "rx", "spectrum", "mpt", "decay", "dsrf", "reference", "uncertainty", "identifiability"} <= set(st["panels"])
+    ident = st["panels"]["identifiability"]
+    assert ident["validator"]["passed"] and ident["excluded_below_rad_s"] > 0 and ident["observable_rad_s"]
+    assert len(st["panels"]["dsrf"]["status"]) == len(st["panels"]["dsrf"]["zeta"])
     assert st["panels"]["reference"]["median_relative_error"] < .1
     assert "not an FEM run" in st["panels"]["reference"]["label"]
     assert not st["hardware_stop_commanded"] and not st["physical_accuracy_validated"]
@@ -245,21 +249,42 @@ def test_failed_reconstruction_is_not_sufficient(monkeypatch):
     assert s.decision["action"] != "STOP_SUFFICIENT"
 
 
-def test_pulse_view_states_its_assumption_and_the_hidden_shift():
-    s = UnifiedSession(waveform="pulse", slowest_rate_rad_s=3000., max_poses=9)
+def test_pulse_view_states_its_assumption_and_interval():
+    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), max_poses=9)
     while s.step():
         pass
     p = s.snapshot()["panels"]
-    assert "stated by the operator" in p["result"]["assumption"] and p["mpt"]["slow_shift_bound_pct"] > 0
+    assert "calliper" not in p["result"]["assumption"] and "no relaxation slower" in p["result"]["assumption"]
+    assert p["mpt"]["interval_half_width_pct"] > 0
+    with pytest.raises(ValueError):
+        UnifiedSession(object_prior=3000.)
 
 
-def test_incomplete_decay_is_reviewed_not_green():
-    s = UnifiedSession(waveform="pulse", object_name="slow_copper_sphere")
+@pytest.mark.parametrize("prior", [None, object_prior("slow_copper_sphere")])
+def test_unidentifiable_pulse_scan_is_reviewed_with_recommendations(prior):
+    s = UnifiedSession(waveform="pulse", object_name="slow_copper_sphere", object_prior=prior)
     while s.step():
         pass
     st = s.snapshot()
-    assert st["decision"]["action"] == "REVIEW" and "decay_incomplete" in st["decision"]["reason"]
-    assert "mpt" not in st["panels"] and "not complete" in st["panels"]["mpt_refused"]
+    assert st["decision"] == {"action": "REVIEW", "reason": "not_identifiable_add_recommended_measurement"}
+    assert not st["sufficiency"]["sufficient"] and not st["sufficiency"]["criteria"]["identifiability"]["pass"]
+    assert "mpt" not in st["panels"] and "not identifiable" in st["panels"]["mpt_refused"]
+    ident = st["panels"]["identifiability"]
+    assert ident["unobservable_slow_rad_s"][1] == ident["observable_rad_s"][0] and not ident["validator"]["passed"]
+    kinds = {f["kind"] for f in st["followups"]}
+    assert {"extended_window", "longer_pulse", "low_frequency_stepped_sine", "low_frequency_multisine"} <= kinds
+    assert ("object_prior" in kinds) == (prior is None)
+    assert any(f.get("predicted", {}).get("resolves") for f in st["followups"])
+    json.dumps(st, allow_nan=False)
+
+
+def test_decay_gate_needs_an_identifiability_statement():
+    a, y, s = data(30)
+    y, yes = y.real, {"identified": True, "value": {"absolute_real": "identified"}}
+    for claim in (None, {}, {"identified": 1}, {"identified": False}):
+        no = feed(SufficiencyGate(), a, y, s, identifiability=claim)
+        assert not no["sufficient"] and [k for k, c in no["criteria"].items() if not c["pass"]] == ["identifiability"]
+    assert feed(SufficiencyGate(), a, y, s, identifiability=yes)["sufficient"]
 
 
 @pytest.mark.parametrize("waveform", ["sine", "chirp", "pulse", "multisine"])

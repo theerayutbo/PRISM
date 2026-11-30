@@ -456,79 +456,29 @@ def late_rate(t_s, values, *, sigma=None, points=3):
     return float(coef[1]), float(std), float(t[idx[-1]])
 
 
-COMPLETE_DECAY = 2.0
-
-
-def decay_complete(t_s, values, *, sigma=None):
-    """Whether the gates reach far enough to exclude slower relaxations in practice.
-
-    The absolute spectrum of a decay needs the assumption that nothing slower than
-    1/t_last exists: such a term would be almost invisible in the gates and yet shift
-    Re(lambda) by its whole amplitude. The assumption is accepted only if the decay has
-    become steep at its last visible gate: rate * t >= 2, less two standard deviations.
-    """
-    rate, std, last = late_rate(t_s, values, sigma=sigma)
-    value = (rate-2*std)*last if np.isfinite(std) else 0.0
-    return bool(value >= COMPLETE_DECAY), {"rate_rad_s": rate, "rate_std_rad_s": std, "last_visible_s": last,
-                                           "rate_times_t": float(rate*last)}
-
-
-def slow_limit(t_s, values, sigma, zeta_slow, *, zeta=None, weight=None, edges=None, delta_chi2=4.0):
-    """Largest amplitude of one relaxation at `zeta_slow` that the decay still allows.
-
-    Profile likelihood: all other terms are refitted (NNLS) and the misfit may rise by
-    `delta_chi2` (4 is about two sigma). A bootstrap cannot give this, because at the
-    c >= 0 boundary it returns zero again and again. The limit grows without bound as
-    zeta_slow falls, so any absolute spectrum rests on an assumed slowest rate.
-    """
-    t = axis(t_s, "t")
-    y, s = np.asarray(values, float), np.broadcast_to(np.asarray(sigma, float), t.shape)
-    if y.shape != t.shape or not np.all(np.isfinite(s) & (s > 0)):
-        raise ValueError("decay with positive sigma required")
-    z = time_grid_to_zeta(t) if zeta is None else axis(zeta, "zeta")
-    q = np.array([positive(zeta_slow, "slow rate")])
-
-    def w(v):
-        return None if weight is None else np.asarray(weight(v), float)
-    a = td_kernel(t, z, w(z), edges)/s[:, None]
-    col = td_kernel(t, q, w(q), edges)[:, 0]/s
-    b = y/s
-    na = np.linalg.norm(a, axis=0)
-    a = a[:, na > 0]/na[na > 0]
-    nc = np.linalg.norm(col)
-    if nc == 0:
-        return np.inf
-
-    def chi(c):
-        return nnls(a, b-c*col/nc, maxiter=60*a.shape[1])[1]**2
-    sol, _ = nnls(np.column_stack([a, col/nc]), b, maxiter=60*(a.shape[1]+1))
-    best, start = chi(sol[-1]), float(sol[-1])
-    lo, hi = start, start+2.0
-    while chi(hi) < best+delta_chi2 and hi < 1e12:
-        lo, hi = hi, 2*hi+1
-    for _ in range(40):
-        mid = (lo+hi)/2
-        lo, hi = (mid, hi) if chi(mid) < best+delta_chi2 else (lo, mid)
-    return float(hi/nc)
-
-
-def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, **kw):
+def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, bounds=None, tolerance=0.1, **kw):
     """Decay to spectrum, with the limits stated explicitly.
 
+    bounds: relaxation_bounds.RateBounds of the object. A decay never shows that slower
+    relaxations are absent, so without a bound no real part is supported.
     Returned keys:
-      difference       lambda(w) - lambda(0) from the visible relaxations only
-      absolute         only with dc_limit and a complete decay, else None
-      supported        1/t_last <= w <= 1/t_first, and the decay is complete
-      supported_imag   the band alone: slow terms hardly change the imaginary part
-      decay_complete   see `decay_complete`
+      difference       lambda(w) - lambda(0) from the fitted relaxations only
+      absolute         only with dc_limit and at least one supported frequency, else None
+      supported        Re and Im identified: in band, within `tolerance`, under `bounds`
+      supported_imag   the same for the imaginary part alone
+      intervals        real/imag profile intervals over every spectrum the bound allows
+      late_decay       late slope of the decay; evidence of presence, never of absence
       missing_bound    |error| bound from relaxations faster than 1/t_first, only if the
                        caller bounds their total amplitude
       not_identifiable plain-language list of what the data cannot give
     """
+    from .identifiability import IDENTIFIED, decay_block, prior_test, quantity_intervals
     w = axis(omega, "omega")
-    fit = fit_td(t_s, values, **kw)
+    t, y = axis(t_s, "t"), np.asarray(values, float)
+    fit = fit_td(t, y, **kw)
     lo, hi = fit.band_rad_s
-    done, detail = decay_complete(t_s, values, sigma=kw.get("sigma"))
+    sigma = kw.get("sigma")
+    rate, std, last = late_rate(t, y, sigma=sigma)
     diff = fit.fd_minus_dc(w)
     bound = None
     if fast_amplitude_bound is not None:
@@ -540,11 +490,26 @@ def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, **kw):
               "the instantaneous term c0*delta(t), hence lambda(inf)"]
     if kw.get("dc_limit") is None:
         limits.append("the DC limit lambda(0); only lambda(w)-lambda(0) is returned")
-    if not done:
-        limits.append("the real part at all frequencies, because the decay is not complete at the last gate")
     band = (w >= lo) & (w <= hi)
-    return {"omega_rad_s": w, "difference": diff, "absolute": fit.fd(w) if fit.c0 is not None and done else None,
-            "supported": band & done, "supported_imag": band, "decay_complete": done, "decay": detail,
+    re = im = np.zeros(len(w), bool)
+    curves = None
+    if bounds is None:
+        limits.append("the real part at all frequencies: no physics bound excludes slower relaxations")
+    else:
+        # Without a stated noise level, 1e-6 of the peak stands for rounding.
+        s = 1e-6*np.max(np.abs(y)) if sigma is None else sigma
+        d = decay_block(t, y, s, weight=kw.get("weight"), edges=kw.get("edges"),
+                        dc_limit=0.0 if kw.get("dc_limit") is None else kw["dc_limit"])
+        if prior_test(d, bounds)["contradicted"]:
+            limits.append("the real part at all frequencies: the data contradict the stated bound")
+        else:
+            q = quantity_intervals(d, low_rate=bounds.lower, omega=w, cap=bounds.amplitude_max_m3, tolerance=tolerance)
+            curves = {k: q[k] for k in ("real", "imag")}
+            re, im = (np.array([v == IDENTIFIED for v in q[k].status]) & band for k in ("real", "imag"))
+    ok = re & im
+    return {"omega_rad_s": w, "difference": diff, "absolute": fit.fd(w) if fit.c0 is not None and ok.any() else None,
+            "supported": ok, "supported_imag": im, "intervals": curves,
+            "late_decay": {"rate_rad_s": rate, "rate_std_rad_s": std, "last_visible_s": last},
             "missing_bound": bound, "band_rad_s": (lo, hi), "not_identifiable": limits, "fit": fit}
 
 
@@ -936,6 +901,6 @@ def rotate_frame(tensors, frame):
 
 
 __all__ = ["DSRF", "TensorDSRF", "relaxation_grid", "refine_grid", "time_grid_to_zeta", "fd_kernel", "td_kernel",
-           "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "late_rate", "decay_complete", "slow_limit", "bootstrap", "identifiability",
+           "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "late_rate", "bootstrap", "identifiability",
            "fit_tensor_fd", "fit_tensor_td", "tensor_draws", "fit_common_frame_fd", "joint_diagonalise", "eigen_report", "rotate_frame",
            "pack", "unpack"]

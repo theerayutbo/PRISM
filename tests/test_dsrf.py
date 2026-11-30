@@ -7,7 +7,9 @@ from prism.conventions import nrmse_percent, pack, unpack
 from prism.dsrf import (bootstrap, eigen_report, fd_kernel, fd_to_td, fit_fd, fit_td,
                         fit_tensor_fd, fit_tensor_td, identifiability, joint_diagonalise,
                         refine_grid, relaxation_grid, td_kernel, td_to_fd)
+from prism.relaxation_bounds import rate_bounds
 from prism.solver_benchmark import sphere_tensor
+from .td_case import sphere_prior
 
 W = np.logspace(1, 7, 200)
 T = np.logspace(-6, -3, 60)
@@ -94,10 +96,14 @@ def test_td_to_fd_states_what_is_not_identifiable():
     lam = (c*z*np.exp(-t[:, None]*z)).sum(1)
     w = np.logspace(2, 6.5, 40)
     free = td_to_fd(t, lam, w)
-    assert free["absolute"] is None and free["missing_bound"] is None and len(free["not_identifiable"]) == 4
+    assert free["absolute"] is None and free["missing_bound"] is None and len(free["not_identifiable"]) == 5
+    # A complete-looking, noise-free decay is still no proof that nothing slower exists.
+    assert not td_to_fd(t, lam, w, dc_limit=0.)["supported"].any()
+    assert td_to_fd(t, lam, w, dc_limit=0.)["absolute"] is None
     with pytest.raises(ValueError):
         free["fit"].fd(w)
-    r = td_to_fd(t, lam, w, dc_limit=0., fast_amplitude_bound=.1*abs(c0))
+    b = rate_bounds(sphere_prior(.004, 35e6))
+    r = td_to_fd(t, lam, w, dc_limit=0., fast_amplitude_bound=.1*abs(c0), bounds=b)
     ref = sphere_spectrum(w, .004, 35e6)
     err = abs(r["absolute"]-ref)/abs(c0)
     ok = r["supported"]
@@ -113,8 +119,11 @@ def test_td_to_fd_states_what_is_not_identifiable():
 def test_wrong_dc_limit_shifts_absolute_but_not_difference():
     z, c, c0, lam = truth(1.)
     w = np.logspace(4, 5, 5)
-    a = td_to_fd(T, lam, w, dc_limit=0.)
-    b = td_to_fd(T, lam, w, dc_limit=1e-7)
+    known = rate_bounds(sphere_prior(.004, 35e6))
+    a = td_to_fd(T, lam, w, dc_limit=0., bounds=known)
+    b = td_to_fd(T, lam, w, dc_limit=1e-7, bounds=known)
+    wrong = td_to_fd(T, lam, w, dc_limit=0., bounds=rate_bounds(sphere_prior(.001, 35e6)))
+    assert not wrong["supported"].any() and "contradict" in wrong["not_identifiable"][-1]
     assert np.allclose(a["difference"], b["difference"])
     assert np.allclose(b["absolute"]-a["absolute"], 1e-7)
 

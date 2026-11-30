@@ -17,12 +17,15 @@ import numpy as np
 from . import chirp, multisine, signal_evidence, stepped_sine
 from .coil_models import ProbeGeometry
 from .conventions import COMPONENTS, PHASOR, axis, nrmse_percent, pack
-from .dsrf import (TensorDSRF, decay_complete, eigen_report, fit_common_frame_fd, fit_tensor_fd, rotate_frame,
-                   slow_limit, tensor_draws)
+from .dsrf import (TensorDSRF, eigen_report, fit_common_frame_fd, fit_tensor_fd, late_rate, rotate_frame,
+                   tensor_draws)
 from .fd_inversion import STRICT_POSE, apply_calibration, invert_spectrum, pose_gap, stack, subtract
 from .fem_reference import FEMSweep
+from .identifiability import (IDENTIFIED, Limits, assess, decay_block, join, prior_test, quantity_intervals,
+                              recommend, spectrum_block, term_flags)
+from .relaxation_bounds import ObjectPrior, RateBounds, rate_bounds
 from .simulate import Bench, bipolar_pulse_current
-from .td_mpt import assemble, invert, relaxation_draws, relaxation_model
+from .td_mpt import assemble, invert, relaxation_draws, relaxation_model, rx_pole_factor
 from .td_signal import apply_gates, extract, log_gates, measured_pulse
 
 METHODS = ("FD-MPT", "TD-MPT", "MS-MPT", "CH-MPT", "FEM-MPT", "REF-MPT")
@@ -44,6 +47,9 @@ class MPTResult:
     model: TensorDSRF | None = None
     dc_limit: np.ndarray | None = None
     draws: tuple | None = None               # bootstrap (zeta, C copies), noise only
+    # Scalar data behind the identifiability assessment (not serialised).
+    evidence: dict | None = field(default=None, repr=False, compare=False)
+    bounds: RateBounds | None = field(default=None, repr=False, compare=False)
     physical_accuracy_validated: bool = False
 
     def __post_init__(self):
@@ -108,7 +114,7 @@ class MPTResult:
                 "dsrf": None if self.model is None else {
                     "zeta_rad_s": self.model.zeta.tolist(), "C_m3": self.model.C.tolist(),
                     "C0_m3": None if self.model.C0 is None else self.model.C0.tolist(),
-                    "band_rad_s": list(self.model.band_rad_s)},
+                    "band_rad_s": list(self.model.band_rad_s), **term_report(self)},
                 "draws": None if self.draws is None else {"zeta_rad_s": np.asarray(self.draws[0]).tolist(),
                                                           "C_m3": np.asarray(self.draws[1]).tolist()},
                 "dc_limit": None if self.dc_limit is None else np.asarray(self.dc_limit).tolist(),
@@ -178,16 +184,9 @@ class MPTResult:
                 raise ValueError("relaxation model contradicts the tensor")
             out.quality["relaxation"] = {"relative_residual": off, "chi2_per_row": chi, "recomputed": True,
                                          "ok": _model_ok({"relative_residual": off, "chi2_per_row": chi})}
-            if out.domain == "td":
-                # The gates themselves are not in the file, so only the draws can be
-                # re-judged; without them a loaded decay has no absolute spectrum.
-                done = quality.get("decay_complete") is True and draws is not None
-                if done:
-                    amount = np.trace(draws[1], axis1=2, axis2=3)
-                    share = amount[:, draws[0] < .999/out.axis[-1]].sum(1)/np.maximum(amount.sum(1), 1e-300)
-                    done = bool(share.mean()+share.std(ddof=1) <= MAX_SLOW_SHARE)
-                out.quality["decay_complete"] = done
-                out.quality["step_response_identifiable"] = done
+            # Whether the data identify the absolute spectrum cannot be judged from a file:
+            # the gates and the pulse response are not in it. A spectrum can be judged again.
+            out = _reassess(out, quality)
         if draws is not None and (len(draws[1]) < 2 or not np.max(np.std(draws[1], axis=0)) > 0):
             raise ValueError("bootstrap draws carry no spread")
         return out
@@ -275,8 +274,7 @@ class Excitation:
 
     FD-MPT: list of stepped_sine.Tone. MS-MPT: MultisineDesign. CH-MPT: ChirpDesign
     plus analysis_hz. TD-MPT: dict(current=SampledCurrent single pulse ending at 0, or
-    "measured" to take it from the recorded current channel, optional slowest_rate_rad_s
-    (a physical lower bound on the relaxation rates, e.g. from a size limit), half_samples, gates (start, stop, count), holdoff_s, rx_pole_hz, rx_order).
+    "measured" to take it from the recorded current channel, half_samples, gates (start, stop, count), holdoff_s, rx_pole_hz, rx_order).
     """
     method: str
     design: object
@@ -366,8 +364,15 @@ def _dc_tensor(dc_limit):
 
 def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, dc_limit=None,
             settle_periods=1, saturation_v=None, frame_id="table", provenance=None, max_condition=1e4,
-            method="tensor", fit_relaxations=True, bootstrap=16, background_tolerance=STRICT_POSE, max_air_drift=None):
+            method="tensor", fit_relaxations=True, bootstrap=16, background_tolerance=STRICT_POSE, max_air_drift=None,
+            object_prior=None, limits=Limits(), tolerance=0.1):
     """Raw captures to MPTResult. `calibration` maps Hz to complex RX factor (FD family).
+
+    object_prior: ObjectPrior or RateBounds, what is known about the object before the
+    measurement. It is the only thing that can exclude relaxations too slow to be seen.
+    Without it a pulse result reports no absolute spectrum. `limits` describe what the
+    instrument allows for the recommended additional measurements; `tolerance` is the
+    relative half width up to which a quantity counts as identified.
 
     dc_limit (0 for nonmagnetic, or a 3x3 tensor) is an assumption supplied by the
     caller. Without it a TD result has no absolute spectrum. `bootstrap` is the number
@@ -378,6 +383,9 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
     """
     if not isinstance(probe, ProbeGeometry) or not scan:
         raise ValueError("probe and at least one capture required")
+    bound = _bounds(object_prior)
+    if isinstance(ex.design, dict) and "slowest_rate_rad_s" in ex.design:
+        raise ValueError("slowest_rate_rad_s was removed: pass object_prior, so that the bound has a stated basis")
     prov = dict(provenance or {}, poses=len(scan), synthetic=_is_synthetic(scan))
     dc = _dc_tensor(dc_limit)
     if any(c.air_after is not None for c in scan) and max_air_drift is None:
@@ -386,7 +394,7 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
         if calibration is not None:
             raise ValueError("TD-MPT takes rx_pole_hz in its design, not a per-frequency calibration")
         return _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition,
-                           method, bootstrap, background_tolerance, max_air_drift)
+                           method, bootstrap, background_tolerance, max_air_drift, bound, limits, tolerance)
     rows, evidence, conf, gaps = _fd_rows(scan, ex, settle_periods, saturation_v, background_tolerance, max_air_drift)
     spec = stack(rows, confidence=conf)
     spec = apply_calibration(spec, calibration) if calibration is not None else spec
@@ -403,7 +411,7 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
                       "chi2_per_row": model.diagnostics["chi2_per_row"],
                       "ok": _model_ok(model.diagnostics)}
         draws = (model.zeta, tensor_draws(model, w, m, cs, domain="fd", dc_limit=dc_limit, n=bootstrap)[0])
-    return MPTResult(ex.method, "fd", out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok],
+    r = MPTResult(ex.method, "fd", out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok],
                      frame_id, {"rx_calibrated": calibration is not None},
                      prov, {"status": list(np.array(out["status"])), "rank": out["rank"], "condition": out["condition"],
                             "normalized_rms": out["normalized_rms"], "unsolved_hz": out["frequency_hz"][~ok],
@@ -412,6 +420,84 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
                             "signal_evidence": evidence, "confidence": out["confidence"], "relaxation": relaxation,
                             "background_gap": {"max_m": max(g[0] for g in gaps), "max_deg": max(g[1] for g in gaps)}},
                      model, dc, draws)
+    return _assessed(r, _fd_blocks(r), bound, limits, tolerance) if model is not None else r
+
+
+def _bounds(prior):
+    if prior is None or isinstance(prior, RateBounds):
+        return prior
+    if not isinstance(prior, ObjectPrior):
+        raise ValueError("object_prior must be an ObjectPrior or RateBounds")
+    return rate_bounds(prior)
+
+
+DIAGONAL = ("xx", "yy", "zz")
+
+
+def _diagonals(tensors, std):
+    """mean/xx/yy/zz values and stds. The mean takes the stds as fully correlated, which
+    is an upper bound (the time-zero error is common to all components)."""
+    d = np.diagonal(tensors, axis1=1, axis2=2)
+    out = {"mean": (d.mean(1), std[:, :3].sum(1)/3)}
+    out.update({k: (d[:, i], std[:, i]) for i, k in enumerate(DIAGONAL)})
+    return out
+
+
+def _dc_of(dc, key):
+    if dc is None:
+        return None
+    return float(np.trace(dc)/3 if key == "mean" else dc[DIAGONAL.index(key), DIAGONAL.index(key)])
+
+
+def _fd_blocks(r):
+    return {k: spectrum_block(r.axis, v, s, dc_limit=_dc_of(r.dc_limit, k))
+            for k, (v, s) in _diagonals(r.tensors, r.component_std).items()}
+
+
+def _assessed(result, blocks, bound, limits, tolerance=0.1, *, omega=None, t_s=None):
+    """Attach the identifiability assessment. Reports, never repairs."""
+    lo, hi = result.band
+    omega = np.geomspace(lo, hi, 9) if omega is None else omega
+    if t_s is None:
+        t_s = np.geomspace(1/hi, 1/lo, 6)
+    a = assess(blocks, bounds=bound, omega=omega, t_s=t_s, tolerance=tolerance)
+    q = dict(result.quality)
+    q["identifiability"] = dict(a.to_dict(), recommendations=recommend(a, limits), tolerance=tolerance)
+    q["absolute_band_rad_s"] = a.bands.get("absolute_real")
+    q["absolute_identified"] = a.bands.get("absolute_real") is not None
+    q["step_response_identifiable"] = a.status.get("step_decay") == IDENTIFIED
+    q["assumption"] = ("none about slow relaxations: they are not bounded" if a.ranges.excluded_slow_below is None else
+                       f"no relaxation slower than {a.ranges.excluded_slow_below:.4g} rad/s: "+"; ".join(a.assumptions))
+    return replace(result, quality=q, evidence=blocks, bounds=bound)
+
+
+def _ranges(result):
+    return (result.quality.get("identifiability") or {}).get("ranges")
+
+
+def term_report(result):
+    """Status of every relaxation term in the model. Terms outside the observable range are
+    fit artefacts of the grid or pure prior, and must not be shown as reconstructed."""
+    r = _ranges(result)
+    if result.model is None or r is None:
+        return {"term_status": None, "reconstructed": None, "dc_limit_identified": False}
+    flags = term_flags(result.model.zeta, r)
+    return {"term_status": flags, "reconstructed": [f == "observable" for f in flags],
+            "dc_limit_identified": bool(result.dc_limit is not None and r["excluded_slow_below"] is not None)}
+
+
+def _reassess(result, quality):
+    """Assessment of a loaded record. Nothing in the file is trusted for this."""
+    q = dict(result.quality)
+    stated = quality.get("identifiability")
+    if result.domain == "td" or result.component_std is None or result.model is None:
+        q.update(absolute_identified=False, absolute_band_rad_s=None, step_response_identifiable=False,
+                 identifiability=None, identifiability_stated_in_file=stated,
+                 assumption="not assessed: the raw gates are not part of a saved record")
+        return replace(result, quality=q)
+    # No prior is taken from the file, so only what the spectrum itself shows remains.
+    return _assessed(replace(result, quality=dict(q, identifiability_stated_in_file=stated)),
+                     _fd_blocks(result), None, Limits())
 
 
 def _model_ok(diagnostics):
@@ -421,11 +507,8 @@ def _model_ok(diagnostics):
     return bool(diagnostics["relative_residual"] <= .01 or (chi is not None and chi <= 9))
 
 
-MAX_SLOW_SHARE = 0.25
-
-
 def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition, method,
-                bootstrap, pose_tolerance, max_air_drift):
+                bootstrap, pose_tolerance, max_air_drift, bound, limits, tolerance):
     d = ex.design
     if saturation_v is None:
         full = scan[0].sample.meta.get("adc_full_scale_v")
@@ -463,66 +546,81 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
     rx_pole = d.get("rx_pole_hz")
     sig = np.sqrt(out["linear"]["noise_std"]**2+(slope*t0_std)**2).mean(1)
     edge = 1/data.center_s[-1]
-    known = d.get("slowest_rate_rad_s")
-    if known is not None and not (np.isfinite(known) and known > 0):
-        raise ValueError("slowest_rate_rad_s must be positive")
+
+    def weight(z):
+        # Rates at the receiver pole are hidden by it: no signal, so they count as unseen.
+        f = np.zeros(len(z))
+        ok = np.ones(len(z), bool) if rx_pole is None else z < .5*2*np.pi*rx_pole
+        f[ok] = factor(z[ok])*(rx_pole_factor(z[ok], rx_pole, d.get("rx_order", 2)) if rx_pole else 1)
+        return f
+    blocks = {k: decay_block(data.center_s, v, np.maximum(e, 1e-300), weight=weight, edges=data.edges_s,
+                             dc_limit=_dc_of(dc, k))
+              for k, (v, e) in _diagonals(out["tensors"], out["component_std"]).items()}
+    # A prior that the data contradict must not shape the reconstruction either.
+    refuted = bound is not None and prior_test(blocks["mean"], bound)["contradicted"]
+    known = None if bound is None or refuted else bound.lower
     chain = {"factor": factor, "rx_pole_hz": rx_pole, "rx_order": d.get("rx_order", 2), "sigma": sig, "min_rate": known}
     model = relaxation_model(data.center_s, data.edges_s, out["tensors"], **chain)
     if dc is not None:
         model = replace(model, C0=dc-model.C.sum(0))
     step = model.td(data.center_s)
-    from .td_mpt import rx_pole_factor
     w = factor(model.zeta)*(rx_pole_factor(model.zeta, rx_pole, d.get("rx_order", 2)) if rx_pole else 1)
     pulsed = model.td(data.center_s, weight=w)
     amp = np.linalg.norm(step, axis=(1, 2))/np.maximum(np.linalg.norm(pulsed, axis=(1, 2)), 1e-300)
     loc = out["location"]
-    # What the gates can say about slow relaxations is limited: the finite pulse
-    # suppresses them and the data often fit equally well with and without. Two checks,
-    # both on the gates: the late slope, and the share a wide fit (1.5 decades below the
-    # last gate, skin-effect prior) gives to them. An operator may instead state a
-    # physical lower bound on the rates.
+    # The gates say little about slow relaxations: the finite pulse suppresses them and the
+    # data often fit equally well with and without. The draws let them back in down to the
+    # physics bound (or 1.5 decades below the last gate); the late slope is reported only
+    # as evidence that slow terms are present, never that they are absent.
     reach = 1.5 if known is None else float(np.clip(np.log10(edge/known), 0.0, 1.5))
-
-    def make_draws(decades):
-        return relaxation_draws(data.center_s, data.edges_s, out["tensors"], out["component_std"],
-                                slow_decades=decades, n=bootstrap, **chain)
-    draws = make_draws(reach)
+    draws = relaxation_draws(data.center_s, data.edges_s, out["tensors"], out["component_std"],
+                             slow_decades=reach, n=bootstrap, **chain)
     raw = np.trace(out["tensors"], axis1=1, axis2=2)/3
     raw_std = np.sqrt(np.sum(out["component_std"][:, :3]**2, axis=1))/3
-    steep, late = decay_complete(data.center_s, raw, sigma=raw_std)
+    late = late_rate(data.center_s, raw, sigma=raw_std)
     amount = np.trace(draws[1], axis1=2, axis2=3)
     share = amount[:, draws[0] < .999*edge].sum(1)/np.maximum(amount.sum(1), 1e-300)
-    late["slow_share"], late["slow_share_std"] = float(share.mean()), float(share.std(ddof=1))
-    if known is not None and known >= edge:
-        done, slow_rate = True, float(known)
-    else:
-        done = bool(steep and share.mean()+share.std(ddof=1) <= MAX_SLOW_SHARE)
-        slow_rate = edge/2 if known is None else float(known)
-    if done and known is None:
-        # Statistical spread under the stated assumption; the bound below covers the rest.
-        draws = make_draws(np.log10(2))
-    slow_max = slow_limit(data.center_s, raw, raw_std, edge/3, zeta=model.zeta, edges=data.edges_s,
-                          weight=lambda z: factor(z)*(rx_pole_factor(z, rx_pole, d.get("rx_order", 2)) if rx_pole else 1))
+    late = {"late_rate_rad_s": late[0], "late_rate_std": late[1], "at_s": late[2], "slow_share_of_wide_fit": float(share.mean()),
+            "slow_share_std": float(share.std(ddof=1)), "use": "evidence of presence only"}
     copies = np.array([pack(replace(model, zeta=draws[0], C=c).td(data.center_s)) for c in draws[1]])
     std = np.maximum(np.sqrt(copies.var(0, ddof=1)+(copies.mean(0)-pack(step))**2), 1e-30)
-    return MPTResult("TD-MPT", "td", data.center_s, step, std, frame_id,
-                     {"rx_calibrated": rx_pole is not None, "current": "measured" if measured else "supplied coil current"},
-                     prov, {"rank": out["linear"]["rank"], "condition": out["linear"]["condition"],
-                            "normalized_rms": out["linear"]["normalized_rms"], "position_m": out["position_m"],
-                            "position_known": out["position_known"],
-                            "position_identifiable": None if loc is None else loc["identifiable"],
-                            "pulse_amplification": amp, "transient": diag, "signal_evidence": evidence,
-                            "background_gap": {"max_m": max(g[0] for g in gaps), "max_deg": max(g[1] for g in gaps)},
-                            "relaxation": {"relative_residual": model.diagnostics["relative_residual"],
-                                           "chi2_per_row": model.diagnostics["chi2_per_row"],
-                                           "ok": _model_ok(model.diagnostics)},
-                            "decay_complete": done, "step_response_identifiable": done, "late_decay": late, "time_zero_std_s": t0_std,
-                            "slow_limit_m3": slow_max, "slow_limit_rate_rad_s": edge/3,
-                            "assumption": f"no relaxation slower than {slow_rate:.4g} rad/s"
-                                          + ("" if known is None else " (stated by the operator)"),
-                            "ridge": model.diagnostics["ridge"], "chi2_per_row": model.diagnostics["chi2_per_row"],
-                      "std_note": "bootstrap of gate noise through the pulse-corrected fit; model error excluded"},
-                     model, dc, draws)
+    r = MPTResult("TD-MPT", "td", data.center_s, step, std, frame_id,
+                  {"rx_calibrated": rx_pole is not None, "current": "measured" if measured else "supplied coil current"},
+                  prov, {"rank": out["linear"]["rank"], "condition": out["linear"]["condition"],
+                         "normalized_rms": out["linear"]["normalized_rms"], "position_m": out["position_m"],
+                         "position_known": out["position_known"],
+                         "position_identifiable": None if loc is None else loc["identifiable"],
+                         "pulse_amplification": amp, "transient": diag, "signal_evidence": evidence,
+                         "background_gap": {"max_m": max(g[0] for g in gaps), "max_deg": max(g[1] for g in gaps)},
+                         "relaxation": {"relative_residual": model.diagnostics["relative_residual"],
+                                        "chi2_per_row": model.diagnostics["chi2_per_row"],
+                                        "ok": _model_ok(model.diagnostics)},
+                         "late_decay": late, "time_zero_std_s": t0_std,
+                         "ridge": model.diagnostics["ridge"], "chi2_per_row": model.diagnostics["chi2_per_row"],
+                         "std_note": "bootstrap of gate noise through the pulse-corrected fit, widened to the "
+                                     "identifiability interval where that is finite; model error excluded"},
+                  model, dc, draws)
+    r = _assessed(r, blocks, bound, limits, tolerance, t_s=np.geomspace(data.center_s[0], data.center_s[-1], 8))
+    return replace(r, component_std=_widened(r))
+
+
+def _widened(r):
+    """Component std not smaller than half the (two-sigma) identifiability interval."""
+    curves = r.quality["identifiability"]["intervals"]
+    std = np.array(r.component_std)
+    extra = np.zeros((len(r.axis), 3))
+    for i, k in enumerate(DIAGONAL):
+        c = curves[k]["decay"]
+        lo, hi = (np.array([np.nan if v is None else v for v in c[n]], float) for n in ("low", "high"))
+        half = (hi-lo)/4
+        ok = np.isfinite(half) & (half > 0)
+        if ok.sum() >= 2:
+            extra[:, i] = np.exp(np.interp(np.log(r.axis), np.log(np.asarray(c["axis"])[ok]), np.log(half[ok])))
+    std[:, :3] = np.maximum(std[:, :3], extra)
+    # A hidden positive semidefinite term obeys |xy| <= sqrt(xx*yy).
+    for j, (a, b) in enumerate(((0, 1), (0, 2), (1, 2))):
+        std[:, 3+j] = np.maximum(std[:, 3+j], np.sqrt(extra[:, a]*extra[:, b]))
+    return std
 
 
 def _reference_model(omega, tensors, n0):
@@ -566,7 +664,7 @@ def rotate_result(result, rotation, frame_id):
         model = replace(model, C=turn(model.C), C0=None if model.C0 is None else turn(model.C0))
     prov = dict(result.provenance, derived=list(result.provenance.get("derived", []))+["rotated to "+frame_id])
     return replace(result, tensors=turn(result.tensors), model=model, frame_id=frame_id, provenance=prov,
-                   component_std=None, draws=None,
+                   component_std=None, draws=None, evidence=None,
                    dc_limit=None if result.dc_limit is None else turn(result.dc_limit))
 
 
@@ -600,16 +698,68 @@ def to_fd(result, frequency_hz):
     m = _model(result)
     if m.C0 is None:
         raise ValueError("absolute spectrum is not identifiable: supply dc_limit")
-    if result.domain == "td" and result.quality.get("decay_complete") is not True:
-        raise ValueError("absolute spectrum is not identifiable: the decay is not complete at the last gate")
+    if result.domain == "td":
+        band = result.quality.get("absolute_band_rad_s")
+        if not result.quality.get("absolute_identified") or band is None:
+            why = (result.quality.get("identifiability") or {}).get("reasons") or [result.quality.get("assumption", "")]
+            raise ValueError("absolute spectrum is not identifiable: "+"; ".join(why))
+        ok = ok & (w >= band[0]*(1-1e-9)) & (w <= band[1]*(1+1e-9))
     return m.fd(w), ok
+
+
+def to_fd_interval(result, frequency_hz, *, tolerance=0.1):
+    """Profile intervals of the diagonal of M(w): {"xx": {"real", "imag"}, ...}.
+
+    Available for any result that still holds its data. Intervals include every
+    relaxation the physics bound allows; without a bound they are infinite where hidden
+    slow terms matter. Noise only.
+    """
+    if result.evidence is None:
+        raise ValueError("result holds no data for an interval: process the raw captures")
+    w = 2*np.pi*axis(frequency_hz, "frequency")
+    bounded = bool(_ranges(result) and _ranges(result)["excluded_slow_below"] is not None)
+    out = {}
+    for k in DIAGONAL:
+        d = result.evidence[k]
+        q = quantity_intervals(d, low_rate=result.bounds.lower if bounded else d.window[0]/1000, omega=w,
+                               cap=result.bounds.amplitude_max_m3 if bounded else None, bounded=bounded,
+                               tolerance=tolerance)
+        out[k] = {"real": q["real"], "imag": q["imag"]}
+    return out
+
+
+def combined_assessment(results, *, object_prior=None, omega=None, t_s=None, limits=Limits(), tolerance=0.1):
+    """Joint assessment of several results of one object in one frame, e.g. a pulse scan
+    plus a low-frequency multisine. The data are fitted together; nothing is averaged."""
+    results = list(results)
+    if len(results) < 2 or any(r.evidence is None for r in results):
+        raise ValueError("at least two results with their data required")
+    if len({r.frame_id for r in results}) != 1:
+        raise ValueError("results must share one frame")
+    # A DC limit assumed for one result must not decide what another one measured.
+    blocks = {k: join([_free_dc(r.evidence[k]) for r in results]) for k in ("mean",)+DIAGONAL}
+    lo, hi = min(r.band[0] for r in results), max(r.band[1] for r in results)
+    a = assess(blocks, bounds=_bounds(object_prior), omega=np.geomspace(lo, hi, 11) if omega is None else omega,
+               t_s=np.geomspace(1/hi, 1/lo, 8) if t_s is None else t_s, tolerance=tolerance)
+    return a, recommend(a, limits)
+
+
+def _free_dc(d):
+    """Same data with the DC limit turned into an unknown."""
+    if d.dc is None or d.domains == ("td",):
+        return replace(d, dc=None)
+    n = len(d.b)//2
+    s = -d.kernel(np.array([1e-9]))[:n, 0]          # Re kernel of a static term is -1/sigma
+    col = np.r_[s, np.zeros(n)][:, None]
+    return replace(d, b=d.b+col[:, 0]*d.dc, offset=col, dc=None)
 
 
 def imaginary_from_decay(result, frequency_hz):
     """Im M(w) of a TD result: (values, component std or None, support mask).
 
-    Needs no DC limit and is insensitive to slow relaxations. The std comes from the
-    bootstrap draws and can be large at the band edges.
+    Needs no DC limit. The mask is False where the data do not identify it; slow
+    relaxations matter less here than for the real part, but they do matter. The std
+    comes from the bootstrap draws.
     """
     f = axis(frequency_hz, "frequency")
     if result.domain != "td":
@@ -623,6 +773,10 @@ def imaginary_from_decay(result, frequency_hz):
         z, copies = result.draws
         d = np.array([pack(replace(model, zeta=z, C=c).fd_minus_dc(w).imag) for c in copies])
         std = np.sqrt(d.var(0, ddof=1)+(d.mean(0)-pack(im))**2)
+    band = ((result.quality.get("identifiability") or {}).get("bands") or {}).get("imaginary")
+    if band is None:
+        return im, std, np.zeros(len(w), bool)
+    lo, hi = max(lo, band[0]), min(hi, band[1])
     return im, std, (w >= lo*(1-1e-9)) & (w <= hi*(1+1e-9))
 
 
@@ -664,21 +818,6 @@ def converted_std(result, ax, *, domain):
     return np.sqrt(d.var(0, ddof=1)+off)
 
 
-def slow_shift_bound(result, frequency_hz):
-    """Two-sigma bound, per frequency, on the shift of each diagonal component that one
-    relaxation three times slower than the last gate could cause without being seen.
-
-    This is not part of `component_std`: it is what the stated assumption protects from.
-    Slower terms could shift the real part by more.
-    """
-    f = axis(frequency_hz, "frequency")
-    limit = result.quality.get("slow_limit_m3")
-    if result.domain != "td" or limit is None:
-        return None
-    x = 1j*2*np.pi*f/result.quality["slow_limit_rate_rad_s"]
-    return limit*np.abs(x/(1+x))
-
-
 def compare(measured, reference, *, domain, points=24, align="none", threshold=.01):
     """Direct comparison on the common supported axis.
 
@@ -698,7 +837,13 @@ def compare(measured, reference, *, domain, points=24, align="none", threshold=.
             ax = measured.axis[(2*np.pi*measured.axis >= lo*(1-1e-9)) & (2*np.pi*measured.axis <= hi*(1+1e-9))]
         else:
             ax = np.geomspace(lo, hi, points)/(2*np.pi)
-        a, _ = to_fd(measured, ax)
+        a, keep = to_fd(measured, ax)
+        if not keep.all() and measured.domain == "td":
+            ax = np.geomspace(*measured.quality["absolute_band_rad_s"], points)/(2*np.pi)
+            ax = ax[(2*np.pi*ax >= lo) & (2*np.pi*ax <= hi)]
+            if len(ax) < 2:
+                raise ValueError("common band holds too few identified points")
+            a, _ = to_fd(measured, ax)
         b, _ = to_fd(reference, ax)
     else:
         if measured.domain == "td":

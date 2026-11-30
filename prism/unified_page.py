@@ -26,16 +26,17 @@ button:focus-visible,summary:focus-visible{outline:2px solid var(--s1);outline-o
 .lamp{width:22px;height:22px;border-radius:50%;background:var(--warn);flex:none}.lamp.ok{background:var(--good)}.lamp.bad{background:var(--bad)}
 ul.crit{list-style:none;margin:10px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:4px 14px;font-size:13px}
 ul.crit li{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--grid);padding:3px 0}
-.mark{display:inline-block;width:1.2em}.pass .mark{color:var(--good)}.fail .mark{color:var(--warn)}
+ul.crit li span:first-child{white-space:nowrap}ul.crit li>span:last-child{text-align:right}.mark{display:inline-block;width:1.2em}.pass .mark{color:var(--good)}.fail .mark{color:var(--warn)}
 dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:8px 0 0;font-size:14px}dt{color:var(--ink2)}dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
 svg{display:block;width:100%;height:auto;touch-action:pan-y}svg text{fill:var(--ink2);font:11px system-ui,sans-serif}
 .legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--ink2);min-height:18px}
 .key{display:inline-flex;align-items:center;gap:5px}.key i{width:16px;height:0;border-top:2px solid;display:inline-block}.key i.dash{border-top-style:dashed}
 .tip{position:fixed;pointer-events:none;background:#0c1319;border:1px solid #57717e;border-radius:8px;padding:6px 9px;font-size:12px;z-index:9;white-space:nowrap}
+.wide{grid-column:span 2}ul.plain{margin:8px 0 0;padding-left:18px;font-size:13px}ul.plain li{margin:2px 0}
 details{font-size:12px;margin-top:4px}summary{cursor:pointer;color:var(--ink2)}.scroll{overflow:auto;max-height:180px}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{padding:2px 6px;text-align:right;border-bottom:1px solid var(--grid)}
 .empty{color:var(--ink2);padding:40px 0;text-align:center}
-@media(max-width:1000px){.top,.grid{grid-template-columns:1fr 1fr}}@media(max-width:680px){main{padding:12px}.top,.grid{grid-template-columns:1fr}}
+@media(max-width:1000px){.top,.grid{grid-template-columns:1fr 1fr}}@media(max-width:680px){main{padding:12px}.top,.grid{grid-template-columns:1fr}.wide{grid-column:auto}}
 </style></head><body><main>
 <header><div><h1>PRISM / Unified MPT</h1><small>Adaptive electromagnetic measurement. <a href="/">Frequency scan view</a></small></div>
 <span class="tag" id="mode">SYNTHETIC SESSION</span></header>
@@ -55,7 +56,9 @@ table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,t
 <section class="panel"><h2>MPT principal values, imaginary part</h2><small>exp(+jwt), dissipation is negative</small><div id="im"></div></section>
 <section class="panel"><h2>Time-domain decay</h2><small id="decaynote"></small><div id="decay"></div></section>
 <section class="panel"><h2>DSRF relaxation spectrum</h2><small id="dsrfnote"></small><div id="dsrf"></div></section>
-<section class="panel"><h2>Stated uncertainty</h2><small>Noise only, relative to tensor norm</small><div id="unc"></div></section>
+<section class="panel"><h2>Stated uncertainty</h2><small id="uncnote">Relative to tensor norm</small><div id="unc"></div></section>
+<section class="panel wide"><h2>Relaxation rates: what these data can see</h2><small id="idnote"></small><div id="ranges"></div><ul class="plain" id="idreasons"></ul></section>
+<section class="panel"><h2>Additional measurements</h2><small id="recnote"></small><ul class="plain" id="recs"></ul></section>
 </div>
 <p class="dim">Green means every listed numerical criterion holds. It is not a probability that a material or shape is identified correctly, and no physical accuracy is certified. All data on this page are synthetic. No hardware is contacted and no stop command is issued.</p>
 </main><div class="tip" id="tip" hidden></div><script>
@@ -114,7 +117,38 @@ function map(d){const host=el('map');host.replaceChildren();const s=mk('svg',{vi
   const n=d.recommendation;if(n){const x=n.position_m[0]*1e3,y=-n.position_m[1]*1e3;mk('path',{d:`M${x-4} ${y}H${x+4}M${x} ${y-4}V${y+4}`,stroke:'var(--ink)','stroke-width':1.4},s);mk('circle',{cx:x,cy:y,r:5,fill:'none',stroke:'var(--ink)'},s)}
   mk('rect',{x:-2.5,y:-2.5,width:5,height:5,fill:'none',stroke:'var(--ink2)'},s);
   el('maplegend').textContent=(d.coverage?`Direction coverage ${num(d.coverage.direction)} · ${d.poses} poses · span ${d.coverage.span_mm.map(v=>Math.round(v)).join(' × ')} mm. `:'')+'Dot: accepted. Cross: recommended. Square: object. Rings 15 mm.'}
-const LABEL={poses:'Poses',rank:'Rank',condition:'Condition',residual:'Fit residual',holdout:'Holdout residual',uncertainty:'Uncertainty',stability:'Stability',coverage:'Coverage',signal:'Signal warnings'};
+const LABEL={poses:'Poses',rank:'Rank',condition:'Condition',residual:'Fit residual',holdout:'Holdout residual',uncertainty:'Uncertainty',stability:'Stability',coverage:'Coverage',identifiability:'Identifiability',signal:'Signal warnings'};
+const idtext=v=>v==null?'not assessed':typeof v==='string'?v:'absolute: '+(v.absolute_real||'–').replaceAll('_',' ');
+const rate=v=>num(v)+' rad/s';
+function ranges(q){const host=el('ranges');host.replaceChildren();const u=el('idreasons');u.replaceChildren();
+  if(!q){el('idnote').textContent='';const d=document.createElement('div');d.className='empty';d.textContent='Not assessed yet';host.append(d);return}
+  el('idnote').textContent='Unobservable means not excluded by these data. It does not mean absent.';
+  const ob=q.observable_rad_s,sl=q.unobservable_slow_rad_s,fa=q.unobservable_fast_rad_s,ex=q.excluded_below_rad_s;
+  const known=[ob&&ob[0],ob&&ob[1],sl&&sl[0],sl&&sl[1],fa&&fa[0],ex].filter(v=>v>0&&isFinite(v));if(!known.length)return;
+  const lo=Math.min(...known)/10,hi=Math.max(...known)*10,W=780,H=86,L=10,R=10;
+  const X=v=>L+(Math.log10(Math.min(Math.max(v,lo),hi))-Math.log10(lo))/(Math.log10(hi)-Math.log10(lo))*(W-L-R);
+  const s=mk('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':'Relaxation rate ranges'},host);
+  const defs=mk('defs',{},s);const pat=mk('pattern',{id:'hatch',width:7,height:7,patternTransform:'rotate(45)',patternUnits:'userSpaceOnUse'},defs);mk('line',{x1:0,y1:0,x2:0,y2:7,stroke:'var(--ink2)','stroke-width':2},pat);
+  const seg=(a,b,fill,name,extra={})=>{if(!(b>a))return;const x=X(a),w=Math.max(X(b)-x-2,1);const g=mk('rect',{x,y:16,width:w,height:26,rx:3,fill,...extra},s);mk('title',{},g).textContent=name};
+  if(ex)seg(lo,ex,'none','Excluded by the stated object: slower than '+rate(ex),{stroke:'var(--line)'});
+  if(sl)seg(sl[0]>0?sl[0]:lo,sl[1],'url(#hatch)','Possible but not observable, slow');
+  if(ob)seg(ob[0],ob[1],'var(--s1)','Observable');
+  if(fa)seg(fa[0],hi,'url(#hatch)','Not observable, fast',{opacity:.55});
+  for(const t of ticks(lo,hi,true)){mk('line',{x1:X(t),x2:X(t),y1:44,y2:49,stroke:'var(--line)'},s);const q2=mk('text',{x:X(t),y:62,'text-anchor':'middle'},s);q2.textContent=lab(t)}
+  const xl=mk('text',{x:W/2,y:80,'text-anchor':'middle'},s);xl.textContent='relaxation rate (rad/s)';
+  const add=t=>{const l=document.createElement('li');l.textContent=t;u.append(l)};
+  add('Observable (solid): '+(ob?rate(ob[0])+' to '+rate(ob[1]):'none'));
+  add('Possible but unobservable, slow side (hatched): '+(sl?(sl[0]>0?rate(sl[0]):'no lower limit')+' to '+rate(sl[1]):'none'));
+  add('Unobservable, fast side (hatched): above '+(fa?rate(fa[0]):'–'));
+  add('Excluded by the stated object (outline): '+(ex?'below '+rate(ex):'nothing, no valid object prior'));
+  const pb=q.physics_bound;if(pb){add(`Slowest mode bound ${rate(pb.lower_hard)}; 5 to 95 % ${num(pb.lower_percentiles.p5)} to ${rate(pb.lower_percentiles.p95)}; weakest input: ${pb.weakest_input}`);
+    const f=pb.plausible_slowest;if(f&&f.fem_rad_s)add(`Slowest rates of similar FEM objects (${f.fem_status}): ${num(f.fem_rad_s[0])} to ${rate(f.fem_rad_s[1])}`)}
+  for(const t of q.reasons)add(t);for(const f of(q.validator?q.validator.flags:[]))add('Validator: '+f.replaceAll('_',' ').toLowerCase())}
+function recs(d){const u=el('recs'),q=(d.panels||{}).identifiability;u.replaceChildren();const list=d.followups||(q?q.recommendations:[]);
+  el('recnote').textContent=list.length?(d.followups?'Predicted effect on this bench, best case':'Advisory, not yet evaluated on the bench model'):'None needed, or nothing assessed yet';
+  for(const r of list){const l=document.createElement('li'),p=r.predicted;const set=r.settings||{};
+    const bits=[set.width_s&&'pulse '+num(1e3*set.width_s)+' ms',set.last_gate_s&&'last gate '+num(1e3*set.last_gate_s)+' ms',set.frequencies_hz&&num(set.frequencies_hz[0])+' to '+num(set.frequencies_hz[set.frequencies_hz.length-1])+' Hz'].filter(Boolean).join(', ');
+    l.textContent=r.kind.replaceAll('_',' ')+(bits?': '+bits:'')+'. '+r.why[0].toUpperCase()+r.why.slice(1)+'.'+(r.blocked_by&&r.blocked_by.length?' Limited: '+r.blocked_by.join('; ')+'.':'')+(p?(p.resolves?' Predicted to resolve it.':' Predicted not to resolve it.'):'');u.append(l)}}
 function row(dl,k,v){const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;dl.append(a,b)}
 function render(d){const q=d.sufficiency,real=d.mode==='mock'&&d.synthetic_only===true,ok=!!(real&&q&&q.sufficient&&d.decision.action==='STOP_SUFFICIENT'),bad=['STOP_ERROR','REVIEW'].includes(d.decision.action);
   el('lamp').className='lamp'+(ok?' ok':bad?' bad':'');
@@ -123,7 +157,7 @@ function render(d){const q=d.sufficiency,real=d.mode==='mock'&&d.synthetic_only=
   el('why').textContent=d.decision.action==='STOP_ERROR'?'Session error: '+d.decision.reason+'. Panels show the last complete state.':d.decision.action==='REVIEW'?'Reason: '+d.decision.reason.replaceAll('_',' ')+'.':q?`${q.passed} of ${q.total} criteria met. ${d.object} (${d.object_source}). ${d.method||''}`:'Collecting the first pose';
   const u=el('crit');u.replaceChildren();if(q)for(const k in q.criteria){const c=q.criteria[k],l=document.createElement('li');l.className=c.pass?'pass':'fail';l.title=c.meaning;
     const a=document.createElement('span');const m=document.createElement('span');m.className='mark';m.textContent=c.pass?'✓':'•';a.append(m,LABEL[k]);
-    const b=document.createElement('span');const val=Array.isArray(c.value)?(c.value.length?c.value.join(', '):'none seen'+(c.untested&&c.untested.length?'; cannot test: '+c.untested.join(', '):'')):k==='stability'?`${num(c.value)} (${c.streak??0}/${c.required??'–'})`:num(c.value);
+    const b=document.createElement('span');const val=Array.isArray(c.value)?(c.value.length?c.value.join(', '):'none seen'+(c.untested&&c.untested.length?'; cannot test: '+c.untested.join(', '):'')):k==='stability'?`${num(c.value)} (${c.streak??0}/${c.required??'–'})`:k==='identifiability'?idtext(c.value):num(c.value);
     b.textContent=val+(Array.isArray(c.limit)||c.limit==null?'':' / '+num(c.limit));l.append(a,b);u.append(l)}
   const sg=el('seg');if(sg.children.length===1)for(const w of d.selections){const b=document.createElement('button');b.type='button';b.textContent=w[0].toUpperCase()+w.slice(1);b.dataset.w=w;b.onclick=()=>fetch('/unified/select?waveform='+w,{method:'POST',headers:{'X-PRISM':'1'}}).then(tick);sg.append(b)}
   for(const b of sg.querySelectorAll('button'))b.setAttribute('aria-pressed',b.dataset.w===d.selection);
@@ -136,12 +170,14 @@ function render(d){const q=d.sufficiency,real=d.mode==='mock'&&d.synthetic_only=
   chart('rx',{title:'RX voltage',series:P.rx?[{name:'RX voltage',x:P.rx.t,y:P.rx.y,color:C[0]}]:[],xlabel:'time (ms)',ylabel:'µV',xunit:'ms',yunit:'µV'});
   const S=P.spectrum,sp=(id,key,unit)=>chart(id,{title:key,series:S?[{name:unit,x:S.x,y:S[key],color:C[0]}]:[],xlog:1,ylog:1,stems:S&&S.lines,floor:1e-4,xlabel:'frequency (Hz)',ylabel:unit,xunit:'Hz',yunit:unit});
   sp('specI','current_a','A');sp('specV','rx_v','V');
-  const M=P.mpt,F=P.reference;el('mptnote').textContent=P.mpt_refused?'Not shown: '+P.mpt_refused:M?(F?`${F.label}, dashed. Median difference ${num(100*F.median_relative_error)} %`:'')+(M.common_frame_supported?'':' Axes rotate with frequency.')+(P.result.assumption?' Assumes '+P.result.assumption+'.'+(M.slow_shift_bound_pct!=null?' A hidden slower one could shift Re by up to '+num(M.slow_shift_bound_pct)+' %.':''):''):'';
-  for(const[id,k]of[['re','re'],['im','im']])chart(id,{title:'MPT '+k,series:M?[...ser(M.x,M[k]).map(s=>({...s,band:M.std})),...(F?ser(M.x,F[k],{dash:1}).map((s,i)=>({...s,name:'Ref '+(i+1)})):[]),...(M.points_x.length?M['points_'+k].map((y,i)=>({name:'Point '+(i+1),x:M.points_x,y,color:C[i],dots:1})):[])]:[],xlog:1,xlabel:'frequency (Hz)',ylabel:'cm³',xunit:'Hz',yunit:'cm³'});
-  const D=P.decay;el('decaynote').textContent=D?(D.measured?'Reconstructed from pulse gates, step-off equivalent':'Predicted from the measured spectrum, step-off equivalent'):'';
+  const M=P.mpt,F=P.reference;el('mptnote').textContent=P.mpt_refused?'Not shown: '+P.mpt_refused:M?(F?`${F.label}, dashed. Median difference ${num(100*F.median_relative_error)} %`:'')+(M.common_frame_supported?'':' Axes rotate with frequency.')+(P.result.assumption?' Assumes '+P.result.assumption+'.':'')+(M.interval_half_width_pct!=null?' Interval with every allowed relaxation: up to ± '+num(M.interval_half_width_pct)+' %.':''):'';
+  for(const[id,k]of[['re','re'],['im','im']])chart(id,{title:'MPT '+k,series:M?[...ser(M.x,M[k]).map(s=>({...s,band:M.std})),...(F?ser(M.x,F[k],{dash:1}).map((s,i)=>({...s,name:'Ref '+(i+1)})):[]),...(M.points_x.length?M['points_'+k].map((y,i)=>({name:'Point '+(i+1),x:M.points_x,y,color:C[i],dots:1})):[])]:[],xlog:1,xlabel:'frequency (Hz)',ylabel:'cm³',xunit:'Hz',yunit:'cm³',empty:P.mpt_refused?'Not identified by these data':undefined});
+  const D=P.decay;const I=P.identifiability,tb=I&&I.bands_rad_s.step_decay;el('decaynote').textContent=D?(D.measured?'Reconstructed from pulse gates, step-off equivalent.':'Predicted from the measured spectrum, step-off equivalent.')+(I?(tb?` Identified from ${num(1e6*tb[0])} to ${num(1e6*tb[1])} µs; a conditional estimate elsewhere.`:' Not identified at any time; a conditional estimate.'):''):'';
   chart('decay',{title:'Decay',series:D?ser(D.x,D.y):[],xlog:1,ylog:1,floor:1e-4,xlabel:'time after turn-off (µs)',ylabel:'cm³/s',xunit:'µs',yunit:'cm³/s'});
-  const Z=P.dsrf;el('dsrfnote').textContent=Z?Z.note:'';chart('dsrf',{title:'DSRF',series:Z?[{name:'Amplitude',x:Z.zeta,y:Z.amplitude,color:C[0]}]:[],xlog:1,stems:1,zero:1,xlabel:'relaxation rate (rad/s)',ylabel:'cm³',xunit:'rad/s',yunit:'cm³'});
-  const U=P.uncertainty;chart('unc',{title:'Uncertainty',series:U?[{name:'Relative std',x:U.x,y:U.relative_pct,color:C[0]}]:[],xlog:1,zero:1,xlabel:U&&U.axis==='us'?'time (µs)':'frequency (Hz)',ylabel:'%',xunit:U&&U.axis==='us'?'µs':'Hz',yunit:'%'})}
+  const Z=P.dsrf;el('dsrfnote').textContent=Z?Z.note:'';const zs=Z?Z.zeta.map((z,i)=>({z,a:Z.amplitude[i],ok:!Z.status||Z.status[i]==='observable'})):[],zp=(k,n,c)=>({name:n,x:zs.filter(q=>q.ok===k).map(q=>q.z),y:zs.filter(q=>q.ok===k).map(q=>q.a),color:c});
+  chart('dsrf',{title:'DSRF',series:Z?[zp(true,'Observable',C[0]),zp(false,'Not reconstructed',"var(--ink2)")]:[],xlog:1,stems:1,zero:1,xlabel:'relaxation rate (rad/s)',ylabel:'cm³',xunit:'rad/s',yunit:'cm³'});
+  ranges(P.identifiability);recs(d);
+  const U=P.uncertainty;el('uncnote').textContent='Relative to tensor norm'+(U?'. Covers '+U.covers:'');chart('unc',{title:'Uncertainty',series:U?[{name:'Relative std',x:U.x,y:U.relative_pct,color:C[0]}]:[],xlog:1,zero:1,xlabel:U&&U.axis==='us'?'time (µs)':'frequency (Hz)',ylabel:'%',xunit:U&&U.axis==='us'?'µs':'Hz',yunit:'%'})}
 let busy=false,last='';async function tick(){if(busy)return;busy=true;try{const r=await fetch('/unified/state',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(!r.ok)throw 0;const t=await r.text();if(t!==last){last=t;render(JSON.parse(t))}}catch(e){last='';el('lamp').className='lamp bad';el('status').textContent='Connection unavailable';el('why').textContent='The last result is no longer current.'}finally{busy=false}}
 tick();setInterval(tick,700);
 </script></body></html>"""

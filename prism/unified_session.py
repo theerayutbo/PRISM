@@ -4,7 +4,6 @@ One pose per step: choose waveform and pose, simulate raw records, reconstruct, 
 sufficiency, recommend what to do next. No hardware, camera or network access. The
 producer owns the stop decision; a browser only displays it.
 """
-from dataclasses import replace
 import json
 from pathlib import Path
 import threading
@@ -13,11 +12,13 @@ import numpy as np
 
 from .conventions import pack
 from .fd_inversion import apply_calibration, stack
+from .physics_validator import validate_relaxation
+from .relaxation_bounds import ObjectPrior, rate_bounds, bounds_with_fem, fem_mesh_path, mesh_outer_radius
 from .simulate import scan_poses
 from .sufficiency import SufficiencyGate, direction_coverage
 from .fd_inversion import STRICT_POSE
 from .unified import (MPTResult, _fd_rows, _plain, converted_std, from_reference, ideal_calibration, process,
-                      record_evidence, simulate_scan, slow_shift_bound, to_fd, to_td)
+                      record_evidence, simulate_scan, term_report, to_fd, to_fd_interval, to_td)
 from .unified_benchmark import (EXCITED, INVERSE, PAIR, POSITION, excitation, make_bench, objects,
                                 sphere_truth)
 from .waveform_model import Candidate, Constraints, Scene, entry_from_spectrum
@@ -61,7 +62,7 @@ class UnifiedSession:
     """Deterministic for a given seed and sequence of selections."""
 
     def __init__(self, *, waveform="auto", object_name="synthetic_anisotropic", seed=0, max_poses=30,
-                 reference=True, fem_root=None, slowest_rate_rad_s=None):
+                 reference=True, fem_root=None, object_prior=None):
         if waveform not in SELECTIONS:
             raise ValueError("unknown waveform selection")
         objs = objects(fem_root)
@@ -69,13 +70,16 @@ class UnifiedSession:
             raise ValueError("unknown synthetic object")
         self.selection, self.object_name, self.seed, self.max_poses = waveform, object_name, seed, max_poses
         self.obj = objs[object_name]
-        self.slowest_rate_rad_s = slowest_rate_rad_s
+        if object_prior is not None and not isinstance(object_prior, ObjectPrior):
+            raise ValueError("object_prior must be an ObjectPrior")
+        self.object_prior = object_prior
+        self.bounds = None if object_prior is None else session_bounds(object_prior, fem_root)
         self.pool = scan_poses(60, seed=seed+1)
         self.order = list(range(60))
         zeta, lib = demo_library()
         self.candidates = shortlist()
         scene = Scene(INVERSE, PAIR, scan_poses(2), POSITION, zeta, lib, constraints=Constraints(max_drive_v=1.),
-                      rx_gain=50.)
+                      rx_gain=50., object_prior=object_prior)
         self.planner = AdaptivePlanner(scene, list(self.candidates.values()),
                                        stop=StopRule(max_relative_error=.05, min_poses=8, max_time_s=60., max_energy_j=5.))
         self.gates = {m: SufficiencyGate() for m in EXCITED}
@@ -120,8 +124,6 @@ class UnifiedSession:
         method = WAVEFORMS[kind]
         ex, periods = excitation(method)
         bench = make_bench(method)
-        if method == "TD-MPT" and self.slowest_rate_rad_s is not None:
-            ex = replace(ex, design=dict(ex.design, slowest_rate_rad_s=self.slowest_rate_rad_s))
         pose = self.pool[rec["pose_index"]]
         scan = simulate_scan(bench, ex, self.obj, POSITION, pose[None], periods=periods,
                              seed=self.seed*1000+len(self.log))
@@ -136,15 +138,25 @@ class UnifiedSession:
 
     def _reconstruct(self, method, ex, bench):
         scan = self.scans[method]
-        warnings = []
+        cal = None
+        if method != "TD-MPT":
+            f = [t.frequency_hz for t in ex.design] if method == "FD-MPT" else (
+                ex.design.frequency_hz if method == "MS-MPT" else ex.analysis_hz)
+            cal = ideal_calibration(bench, f)
+        self._result, self._validation = None, None
+        if len(scan) >= 7:
+            try:
+                self._result = process(scan, ex, INVERSE, position_m=POSITION, calibration=cal, dc_limit=0,
+                                       saturation_v=.99, bootstrap=8, object_prior=self.bounds)
+            except ValueError as exc:
+                self.log[-1]["note"] = str(exc)
+        if self._result is not None:
+            self._validation = validate_relaxation(self._result)
         if method == "TD-MPT":
             seen = [record_evidence(ex, r) for c in scan for r in (c.sample, c.air)]
             warnings = sorted({w for e in seen for w in e["reasons"]})
             state = self._td_gate(ex, warnings, sorted({w for e in seen for w in e["untested"]}))
         else:
-            f = [t.frequency_hz for t in ex.design] if method == "FD-MPT" else (
-                ex.design.frequency_hz if method == "MS-MPT" else ex.analysis_hz)
-            cal = ideal_calibration(bench, f)
             rows, evidence, conf, _ = _fd_rows(scan, ex, 1, .99, STRICT_POSE)
             warnings = sorted({w for e in evidence for w in e["reasons"]})
             untested = sorted({w for e in evidence for w in e["untested"]})
@@ -152,15 +164,6 @@ class UnifiedSession:
             state = self.gates[method].evaluate_spectrum(spec, INVERSE, POSITION, warnings=warnings, untested=untested)
         self._gate_state = state
         self._warnings[method] = warnings
-        self._result = None
-        if state["criteria"]["rank"]["pass"] and len(scan) >= 7:
-            cal = None if method == "TD-MPT" else ideal_calibration(bench, f)
-            try:
-                self._result = process(scan, ex, INVERSE, position_m=POSITION, calibration=cal, dc_limit=0,
-                                       saturation_v=.99, bootstrap=8)
-            except ValueError as exc:
-                self._result = None
-                self.log[-1]["note"] = str(exc)
 
     def _td_gate(self, ex, warnings, untested):
         from .td_mpt import assemble
@@ -173,16 +176,22 @@ class UnifiedSession:
             ref.append(tr.reference_a)
         data = assemble(gates, [c.pose for c in self.scans["TD-MPT"]], ref)
         y, s = data.scaled()
-        return self.gates["TD-MPT"].evaluate(y, s, INVERSE.design(POSITION, data.poses), 1,
-                                             warnings=warnings, untested=untested)
+        return self.gates["TD-MPT"].evaluate(y, s, INVERSE.design(POSITION, data.poses), 1, warnings=warnings,
+                                             untested=untested, identifiability=self._result_identifiability())
+
+    def _result_identifiability(self):
+        r = self._result
+        if r is None:
+            return None
+        return {"identified": bool(r.quality.get("absolute_identified")) and bool(self._validation["passed"]),
+                "value": r.quality["identifiability"]["status"], "band_rad_s": r.quality.get("absolute_band_rad_s")}
 
     def _decide(self, method):
         plan = self.planner.status()
-        unresolved = (self._result is not None and self._result.domain == "td"
-                      and self._result.quality.get("decay_complete") is not True)
-        if self._gate_state["sufficient"] and unresolved:
-            # More poses cannot help: the gates end before the object has decayed.
-            self.decision = {"action": "REVIEW", "reason": "decay_incomplete_lengthen_gates_state_slowest_rate_or_change_waveform"}
+        failed = [k for k, c in self._gate_state["criteria"].items() if not c["pass"]]
+        if failed == ["identifiability"] and self._result is not None:
+            # More poses cannot help: the data do not reach the slow relaxations.
+            self.decision = {"action": "REVIEW", "reason": "not_identifiable_add_recommended_measurement"}
         elif self._gate_state["sufficient"] and self._result is not None:
             self.decision = {"action": "STOP_SUFFICIENT", "reason": "all_sufficiency_criteria_passed"}
         elif self._gate_state["sufficient"]:
@@ -208,6 +217,8 @@ class UnifiedSession:
             s["recommendation"] = self.recommend()
         if self.log:
             s["plan"] = {("model_action" if k == "action" else k): v for k, v in self._plan.items()}
+            if s["terminal"] and "identifiability" in self._plan["pending"]:
+                s["followups"] = self.planner.followups()
             p = np.array([self.pool[e["pose_index"]] for e in self.log])
             s["coverage"] = {"direction": direction_coverage(INVERSE.design(POSITION, p)),
                              "span_mm": (1e3*np.ptp(p[:, :3, 3], axis=0)).tolist(), "poses": len(p)}
@@ -252,8 +263,9 @@ class UnifiedSession:
     def _result_panels(self):
         r = self._result
         out = {"result": {"method": r.method, "condition": r.quality["condition"],
-                          "relaxation": r.quality.get("relaxation"), "decay_complete": r.quality.get("decay_complete"),
-                          "assumption": r.quality.get("assumption")}}
+                          "relaxation": r.quality.get("relaxation"), "absolute_identified": r.quality.get("absolute_identified"),
+                          "assumption": r.quality.get("assumption")},
+               "identifiability": self._identifiability_panel()}
         f = np.geomspace(max(r.band[0], 2*np.pi*400), r.band[1], 40)/(2*np.pi)
         d = r.eigen()["frame"]
 
@@ -271,9 +283,7 @@ class UnifiedSession:
                           "points_re": (principal(r.tensors).real*1e6).T.tolist() if r.domain == "fd" else [],
                           "points_im": (principal(r.tensors).imag*1e6).T.tolist() if r.domain == "fd" else [],
                           "common_frame_supported": rep["common_frame_supported"]}
-            bound = slow_shift_bound(r, f)
-            if bound is not None:
-                out["mpt"]["slow_shift_bound_pct"] = float(100*np.max(bound)/np.max(np.abs(lam)))
+            out["mpt"]["interval_half_width_pct"] = self._interval_pct(f)
             if self.reference is not None:
                 g, _ = to_fd(self.reference, f)
                 q = principal(g)
@@ -296,11 +306,53 @@ class UnifiedSession:
         if r.model is not None:
             amp = np.trace(r.model.C, axis1=1, axis2=2)/3*1e6
             out["dsrf"] = {"zeta": r.model.zeta.tolist(), "amplitude": amp.tolist(), "unit": "cm^3",
-                           "band": list(r.band), "note": "isotropic part; individual terms are not unique"}
+                           "band": list(r.band), "note": "isotropic part; individual terms are not unique",
+                           "status": term_report(r)["term_status"]}
         rel = np.linalg.norm(r.component_std, axis=1)/np.linalg.norm(pack(r.tensors), axis=1)
         out["uncertainty"] = {"x": (r.axis if r.domain == "fd" else r.axis*1e6).tolist(), "relative_pct": (100*rel).tolist(),
-                              "axis": "Hz" if r.domain == "fd" else "us", "covers": "stated noise only"}
+                              "axis": "Hz" if r.domain == "fd" else "us", "covers": "stated noise only" if r.domain == "fd" else
+                              "stated noise, widened by hidden relaxations where the bound makes that finite"}
         return out
+
+
+    def _interval_pct(self, f):
+        """Largest relative half width of the diagonal over the plotted axis, percent."""
+        r = self._result
+        try:
+            iv = to_fd_interval(r, f[[0, len(f)//2, -1]])
+        except ValueError:
+            return None
+        h = max(float(np.max(c[p].half_width/np.maximum(np.hypot(c["real"].best, c["imag"].best), 1e-300)))
+                for c in iv.values() for p in ("real", "imag"))
+        return 100*h if np.isfinite(h) else None
+
+    def _identifiability_panel(self):
+        q = self._result.quality.get("identifiability")
+        if q is None:
+            return None
+        r = q["ranges"]
+        b = q["bounds"]
+        return {"status": q["status"], "bands_rad_s": q["bands"], "observable_rad_s": r["observable"],
+                "unobservable_slow_rad_s": r["unobservable_slow"], "unobservable_fast_rad_s": r["unobservable_fast"],
+                "excluded_below_rad_s": r["excluded_slow_below"], "reasons": q["reasons"], "assumptions": q["assumptions"],
+                "physics_bound": None if b is None else {k: b[k] for k in (
+                    "lower_hard", "lower_percentiles", "upper_hard", "weakest_input", "sources", "plausible_slowest")},
+                "recommendations": q["recommendations"], "validator": self._validation,
+                "meaning": "profile likelihood, noise only; unobservable is not absent"}
+
+
+def session_bounds(prior, fem_root=None):
+    """Physics bound, with the FEM bank as an advisory constraint when it is available."""
+    if fem_root is None:
+        return rate_bounds(prior)
+    from .fem_reference import upstream_validation_sweeps
+    sweeps = upstream_validation_sweeps(fem_root)
+    radii = {}
+    for name in sweeps:
+        path = fem_mesh_path(fem_root, name)
+        if path is not None:
+            radii[name] = mesh_outer_radius(path)
+    return bounds_with_fem(prior, sweeps, outer_radius_alpha=radii)
 
 
 class SessionRunner:

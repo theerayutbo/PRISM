@@ -14,11 +14,11 @@ from prism.multisine import design, frequency_targets
 from prism.pulse import rect_factor
 from prism.simulate import Bench, Front, isotropic, scan_poses
 from prism.unified import (Excitation, MPTResult, acquisition_time, compare, dumps, from_fem, from_reference, from_truth,
-                           imaginary_from_decay,
+                           combined_assessment, imaginary_from_decay, to_fd_interval,
                            ideal_calibration, match_references, process, rotate_result, simulate_scan, to_fd, to_td)
 from .fd_case import PAIR, bench
 from .fem_data import ROOT, requires_fem
-from .td_case import FORWARD, FS, INVERSE, N, POS, pulse, truth
+from .td_case import FORWARD, FS, INVERSE, N, POS, PRIOR, pulse, sphere_prior, truth
 
 NS, FS2 = 16384, 125e6/128
 POSES = scan_poses(14)
@@ -54,7 +54,7 @@ def run(method, obj=None, **kw):
 
 @pytest.fixture(scope="module")
 def results():
-    return {m: run(m) for m in ("FD-MPT", "MS-MPT", "CH-MPT", "TD-MPT")}
+    return {m: run(m, object_prior=PRIOR) for m in ("FD-MPT", "MS-MPT", "CH-MPT", "TD-MPT")}
 
 
 def test_every_method_returns_the_same_result_type(results):
@@ -86,6 +86,8 @@ def test_json_roundtrip_is_exact_and_refuses_over_claims(results):
         back = MPTResult.from_json(data)
         assert np.array_equal(back.tensors, r.tensors) and np.array_equal(back.axis, r.axis)
         assert np.allclose(back.model.C, r.model.C)
+        flags = data["dsrf"]["term_status"]
+        assert len(flags) == len(r.model.zeta) and data["dsrf"]["reconstructed"] == [f == "observable" for f in flags]
     with pytest.raises(ValueError):
         MPTResult.from_json(dict(data, physical_accuracy_validated=True))
     with pytest.raises(ValueError):
@@ -197,20 +199,35 @@ def test_bank_matching_ranks_truth_first_and_gives_no_probability(results):
 
 # ------------------------------------------------------------ review regressions
 
-def test_slow_object_absolute_td_spectrum_is_refused_but_imaginary_part_is_right():
-    slow = isotropic(lambda w: sphere_spectrum(w, .014, 5.8e7))
-    r = run("TD-MPT", obj=slow)
-    assert r.quality["decay_complete"] is False and not r.quality["step_response_identifiable"]
+SLOW = isotropic(lambda w: sphere_spectrum(w, .014, 5.8e7))
+
+
+@pytest.mark.parametrize("prior", [None, sphere_prior(.014, 5.8e7)])
+def test_slow_object_absolute_td_spectrum_is_refused_and_ranges_are_separate(prior):
+    r = run("TD-MPT", obj=SLOW, object_prior=prior)
+    assert not r.quality["absolute_identified"] and not r.quality["step_response_identifiable"]
     f = np.geomspace(3e3, 1.4e4, 6)
-    with pytest.raises(ValueError, match="not complete"):
+    with pytest.raises(ValueError, match="not identifiable"):
         to_fd(r, f)
-    im, std, ok = imaginary_from_decay(r, f)
-    assert std.shape == (6, 6) and np.all(std > 0)
-    ref = sphere_spectrum(2*np.pi*f, .014, 5.8e7)
-    assert ok.all() and np.max(abs(im[:, 0, 0]-ref.imag)/abs(ref)) < .05
+    q = r.quality["identifiability"]
+    obs, slow, fast = (q["ranges"][k] for k in ("observable", "unobservable_slow", "unobservable_fast"))
+    assert slow[1] == obs[0] < obs[1] == fast[0]
+    if prior is None:
+        assert slow[0] == 0 and q["ranges"]["excluded_slow_below"] is None and q["bounds"] is None
+        assert "not bounded" in r.quality["assumption"] and np.isinf(q["missing_decades"])
+        assert not imaginary_from_decay(r, f)[2].any()
+        assert q["recommendations"][0]["kind"] in {"object_prior", "extended_window"}
+    else:
+        true = np.pi**2/(4e-7*np.pi*5.8e7*.014**2)
+        assert q["ranges"]["excluded_slow_below"] < true and slow[0] < true < slow[1]
+        kinds = {x["kind"] for x in q["recommendations"]}
+        assert kinds == {"extended_window", "longer_pulse", "low_frequency_stepped_sine", "low_frequency_multisine"}
+        assert "enclos" in " ".join(q["bounds"]["plausible_slowest"]["basis"])
+    flags = json.loads(dumps(r))["dsrf"]["term_status"]
+    assert all((z >= obs[0]*.99) == (k in {"observable", "unobservable_fast"}) for z, k in zip(r.model.zeta, flags))
 
 
-def test_hidden_slow_part_is_not_certified_by_the_model():
+def test_interval_covers_a_hidden_slow_part_whatever_the_gates_look_like():
     """Thin fast shell plus a slow core: the fitted grid looks steep, the gates do not."""
     z0 = 1/25e-6
 
@@ -219,45 +236,58 @@ def test_hidden_slow_part_is_not_certified_by_the_model():
         return (sphere_spectrum(w, .012, 5.8e7)+shell)[:, None, None]*np.eye(3)
     ex = excitations()["TD-MPT"]
     f = np.geomspace(3e3, 1.4e4, 4)
+    # Radius that encloses the amplitude of core and shell: 2 pi a^3 = 2 pi .012^3 + 5e-5.
+    prior = sphere_prior(.0215, 5.8e7)
     for gain in (10., 2.):
         b = Bench(FORWARD, Front(noise_v_per_rthz=5e-9, rx_gain=gain, current_noise_a=1e-6), None, (3e-6,))
         scan = simulate_scan(b, ex, obj, POS, POSES, periods=32, seed=2)
-        r = process(scan, ex, FORWARD, position_m=POS, dc_limit=0)
-        if gain == 10.:
-            # Clean gates show the slow core: refused.
-            assert r.quality["decay_complete"] is False and r.quality["late_decay"]["slow_share"] > .5
-            with pytest.raises(ValueError, match="not complete"):
-                to_fd(r, f)
-        elif r.quality["decay_complete"]:
-            # A coarse converter hides it. The result then rests on its stated assumption,
-            # and the reported bound has to cover what the assumption left out.
-            from prism.unified import slow_shift_bound
-            d = np.abs((to_fd(r, f)[0]-obj(2*np.pi*f))[:, 0, 0])
-            assert np.all(d < slow_shift_bound(r, f))
+        r = process(scan, ex, FORWARD, position_m=POS, dc_limit=0, object_prior=prior)
+        assert not r.quality["absolute_identified"]
+        with pytest.raises(ValueError, match="not identifiable"):
+            to_fd(r, f)
+        truth_ = obj(2*np.pi*f)[:, 0, 0].real
+        for k in ("xx", "yy", "zz"):
+            c = to_fd_interval(r, f)[k]["real"]
+            assert np.all((c.low <= truth_) & (truth_ <= c.high))
+            assert np.all(c.half_width > .05*abs(truth_))
 
 
-def test_slow_limit_is_a_profile_bound_and_operator_knowledge_tightens_it(results):
-    from prism.dsrf import slow_limit
-    from prism.unified import converted_std
-    t = np.geomspace(1e-5, 5e-4, 20)
-    z, c, _ = sphere_relaxations(.006, 3e7, 1., 400)
-    y = (c*z*np.exp(-t[:, None]*z)).sum(1)
-    s = np.full(20, 1e-4*y.max())
-    a, b = (slow_limit(t, y, s, r) for r in (2000/3, 2000/30))
-    assert 0 < a < b                                   # slower terms are harder to exclude
-    assert slow_limit(t, y, s*10, 2000/3) > a
+def test_prior_makes_the_spectrum_identifiable_and_a_wrong_one_is_refused(results):
     r = results["TD-MPT"]
-    assert "no relaxation slower" in r.quality["assumption"] and r.quality["slow_limit_m3"] > 0
-    ex = excitations()["TD-MPT"]
-    b = Bench(FORWARD, Front(noise_v_per_rthz=5e-9, rx_gain=20.), None, (3e-6,))
-    scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=32, seed=3)
-    known = process(scan, Excitation("TD-MPT", dict(ex.design, slowest_rate_rad_s=5000.)), INVERSE, position_m=POS,
-                    dc_limit=0)
     f = np.geomspace(3e3, 1.4e4, 4)
-    assert "operator" in known.quality["assumption"] and known.quality["decay_complete"]
-    assert np.all(converted_std(known, f, domain="fd")[:, 0] > 0)
-    with pytest.raises(ValueError, match="slowest_rate"):
-        process(scan, Excitation("TD-MPT", dict(ex.design, slowest_rate_rad_s=-1.)), INVERSE, position_m=POS, dc_limit=0)
+    q = r.quality["identifiability"]
+    assert r.quality["absolute_identified"] and not q["prior_test"]["contradicted"]
+    assert "no relaxation slower" in r.quality["assumption"] and "calliper" in " ".join(q["bounds"]["sources"])
+    from prism.unified import converted_std
+    assert np.all(converted_std(r, f, domain="fd")[:, 0] > 0)
+    # An object stated half as large as it is: the data say no, and the bound is dropped.
+    wrong = run("TD-MPT", object_prior=sphere_prior(.004, 2e7))
+    assert wrong.quality["identifiability"]["prior_test"]["contradicted"] and not wrong.quality["absolute_identified"]
+    assert wrong.quality["identifiability"]["ranges"]["excluded_slow_below"] is None
+    with pytest.raises(ValueError, match="contradict"):
+        to_fd(wrong, f)
+    # Its decay is fitted without the refuted bound.
+    assert compare(wrong, run("TD-MPT"), domain="td")["median_relative_tensor_error"] < .02
+    ex = excitations()["TD-MPT"]
+    with pytest.raises(ValueError, match="slowest_rate_rad_s was removed"):
+        process([1], Excitation("TD-MPT", dict(ex.design, slowest_rate_rad_s=5000.)), INVERSE, position_m=POS, dc_limit=0)
+    with pytest.raises(ValueError, match="object_prior"):
+        run("TD-MPT", object_prior={"size": 1})
+
+
+def test_low_frequency_followup_resolves_what_the_pulse_cannot():
+    td = run("TD-MPT", obj=SLOW)
+    ms = run("MS-MPT", obj=SLOW, dc_limit=None)
+    a, rec = combined_assessment([td, ms], omega=2*np.pi*np.geomspace(2.2e3, 1.4e4, 4))
+    ref = sphere_spectrum(2*np.pi*np.geomspace(2.2e3, 1.4e4, 4), .014, 5.8e7).real
+    assert a.status["absolute_real"] == "identified"
+    assert np.max(abs(a.curves["xx"]["real"].best/ref-1)) < .05
+    # Slower terms stay unobserved and are still listed; the DC limit is not claimed.
+    assert a.ranges.unobservable_slow[0] == 0 and any(x["kind"] == "object_prior" for x in rec)
+    with pytest.raises(ValueError, match="two results"):
+        combined_assessment([td])
+    with pytest.raises(ValueError, match="frame"):
+        combined_assessment([td, replace(ms, frame_id="object")])
 
 
 def test_noisy_pose_keeps_its_low_weight():
@@ -367,8 +397,17 @@ def test_flags_in_a_file_do_not_unlock_conversion(results):
     assert back.quality["relaxation"]["recomputed"] and back.quality["signal_evidence_missing"]
     slow = run("TD-MPT", obj=isotropic(lambda w: sphere_spectrum(w, .014, 5.8e7)))
     forged = json.loads(dumps(slow))
-    forged["quality"]["decay_complete"] = True
-    assert MPTResult.from_json(forged).quality["decay_complete"] is False
+    forged["quality"].update(absolute_identified=True, absolute_band_rad_s=[1., 1e6], step_response_identifiable=True)
+    for data_ in (forged, json.loads(dumps(results["TD-MPT"]))):
+        loaded = MPTResult.from_json(data_)
+        assert loaded.quality["absolute_identified"] is False and loaded.quality["identifiability"] is None
+        with pytest.raises(ValueError, match="not identifiable"):
+            to_fd(loaded, np.array([5e3, 6e3]))
+    # A spectrum is judged again, without the prior the file claims.
+    fd = json.loads(dumps(results["MS-MPT"]))
+    fd["quality"]["identifiability"]["ranges"]["observable"] = [1e-3, 1e9]
+    again = MPTResult.from_json(fd).quality["identifiability"]
+    assert again["ranges"]["observable"][0] > 100 and again["bounds"] is None
     for change in ({"component_std": np.zeros_like(results["TD-MPT"].component_std).tolist()}, {"frame_id": 7}):
         with pytest.raises(ValueError):
             MPTResult.from_json({**json.loads(dumps(results["TD-MPT"])), **change})

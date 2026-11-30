@@ -22,6 +22,8 @@ CRITERIA = {
     "stability": "tensor change within max_relative_change at every axis point, for stable_checks consecutive "
                  "updates with new poses while every other criterion holds",
     "coverage": "field-direction coverage at least min_coverage",
+    "identifiability": "the data identify an absolute spectrum: measured directly (spectral data), or inferred from pulse "
+                       "data under a stated physics bound that the data do not contradict",
     "signal": "no signal warning among the failure types this method can see, and no repeated observation",
 }
 
@@ -58,8 +60,12 @@ class SufficiencyGate:
     def reset(self):
         self._previous, self._streak, self._count = None, 0, 0
 
-    def evaluate(self, observations, sigma, design, channels, *, warnings=(), untested=()):
-        """observations, sigma: (A, P*C) calibrated y = design @ m, real or complex."""
+    def evaluate(self, observations, sigma, design, channels, *, warnings=(), untested=(), identifiability=None):
+        """observations, sigma: (A, P*C) calibrated y = design @ m, real or complex.
+
+        Complex data are spectra. Real data are decays and need `identifiability`:
+        {"identified": bool, "value": ...} from the calculator. Missing means failed.
+        """
         y, s = np.asarray(observations), np.asarray(sigma, float)
         a = np.asarray(design, float)
         if type(channels) is not int or channels < 1 or a.ndim != 2 or a.shape[1] != 6 or len(a) % channels:
@@ -78,6 +84,12 @@ class SufficiencyGate:
         out["poses"].update(value=poses, limit=self.min_poses, supplied=total)
         out["signal"].update(value=warnings, limit=[], untested=sorted(set(untested)))
         out["signal"]["pass"] = not warnings
+        if np.iscomplexobj(y):
+            out["identifiability"].update(value="measured directly")
+            out["identifiability"]["pass"] = True
+        else:
+            out["identifiability"].update(value=None if identifiability is None else identifiability.get("value"))
+            out["identifiability"]["pass"] = bool(identifiability is not None and identifiability.get("identified") is True)
         cov = direction_coverage(a)
         out["coverage"].update(value=cov, limit=self.min_coverage)
         out["coverage"]["pass"] = cov >= self.min_coverage
@@ -121,7 +133,8 @@ class SufficiencyGate:
             out["holdout"]["value"] = float(np.max(held))
             out["holdout"]["pass"] = out["holdout"]["value"] <= self.max_residual
         v = np.asarray(tensors)
-        others = all(c["pass"] for k, c in out.items() if k != "stability")
+        # Identifiability does not depend on more poses, so it does not hold stability back.
+        others = all(c["pass"] for k, c in out.items() if k not in {"stability", "identifiability"})
         change = None
         same_axis = self._previous is not None and self._previous.shape == v.shape
         if same_axis:
