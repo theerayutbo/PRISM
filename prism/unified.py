@@ -462,7 +462,11 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
         return pulse.factor(q, t_zero_s=0.)/(1+np.exp(-np.minimum(q*period/2, 700)))
     rx_pole = d.get("rx_pole_hz")
     sig = np.sqrt(out["linear"]["noise_std"]**2+(slope*t0_std)**2).mean(1)
-    chain = {"factor": factor, "rx_pole_hz": rx_pole, "rx_order": d.get("rx_order", 2), "sigma": sig}
+    edge = 1/data.center_s[-1]
+    known = d.get("slowest_rate_rad_s")
+    if known is not None and not (np.isfinite(known) and known > 0):
+        raise ValueError("slowest_rate_rad_s must be positive")
+    chain = {"factor": factor, "rx_pole_hz": rx_pole, "rx_order": d.get("rx_order", 2), "sigma": sig, "min_rate": known}
     model = relaxation_model(data.center_s, data.edges_s, out["tensors"], **chain)
     if dc is not None:
         model = replace(model, C0=dc-model.C.sum(0))
@@ -477,10 +481,6 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
     # both on the gates: the late slope, and the share a wide fit (1.5 decades below the
     # last gate, skin-effect prior) gives to them. An operator may instead state a
     # physical lower bound on the rates.
-    edge = 1/data.center_s[-1]
-    known = d.get("slowest_rate_rad_s")
-    if known is not None and not (np.isfinite(known) and known > 0):
-        raise ValueError("slowest_rate_rad_s must be positive")
     reach = 1.5 if known is None else float(np.clip(np.log10(edge/known), 0.0, 1.5))
 
     def make_draws(decades):

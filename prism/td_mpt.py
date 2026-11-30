@@ -315,11 +315,14 @@ def rx_pole_factor(zeta, pole_hz, order=2):
     return (1-x)**(-float(order))
 
 
-def _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade):
+def _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade, min_rate=None):
     from .dsrf import time_grid_to_zeta
 
     def grid(slow):
         z = time_grid_to_zeta(center_s, per_decade=per_decade, extend_slow=slow)
+        if min_rate is not None and min_rate > z[0]:
+            # A stated lower bound replaces the candidates below it.
+            z = np.r_[min_rate, z[z > min_rate*1.02]]
         return z if rx_pole_hz is None else z[z < 0.5*2*np.pi*rx_pole_hz]
 
     def weight(q):
@@ -329,25 +332,25 @@ def _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade):
 
 
 def relaxation_model(center_s, edges_s, tensors, *, factor, sigma=None, rx_pole_hz=None,
-                     rx_order=2, dc_limit=None, per_decade=8, iterations=6000):
+                     rx_order=2, dc_limit=None, per_decade=8, iterations=6000, min_rate=None):
     """Tensor DSRF of gated M_eff(t), undoing the pulse factor and the RX poles.
 
     factor: callable zeta -> finite-pulse factor from measured current.
     Returns a TensorDSRF whose td() is the ideal step-off response.
     """
-    grid, weight = _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade)
+    grid, weight = _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade, min_rate)
     return fit_tensor_td(center_s, tensors, zeta=grid(0.0), sigma=sigma, weight=weight, edges=edges_s,
                          dc_limit=dc_limit, iterations=iterations)
 
 
 def relaxation_draws(center_s, edges_s, tensors, component_std, *, factor, sigma, slow_decades=0.3,
-                     rx_pole_hz=None, rx_order=2, per_decade=8, iterations=6000, n=16):
+                     rx_pole_hz=None, rx_order=2, per_decade=8, iterations=6000, n=16, min_rate=None):
     """(zeta, C draws) of a bootstrap that lets relaxations slower than the last gate back in.
 
     The data cannot exclude such terms, so the spread and the offset of these draws from
     the point fit belong to the uncertainty.
     """
-    grid, weight = _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade)
+    grid, weight = _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade, min_rate)
     wide = fit_tensor_td(center_s, tensors, zeta=grid(slow_decades), sigma=sigma, weight=weight, edges=edges_s,
                          iterations=iterations)
     c, _ = tensor_draws(wide, center_s, tensors, component_std, domain="td", weight=weight, edges=edges_s, n=n)

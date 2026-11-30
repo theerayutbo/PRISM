@@ -352,7 +352,7 @@ def classification(*, per_class=8, n_poses=10, noise=5e-9, seed=0):
                                   noise=noise)
             if r is None:
                 dropped += 1
-                r = np.full(2*len(FD_EVAL), np.nan)
+                r = np.full(len(TD_EVAL) if m == "TD-MPT" else 2*len(FD_EVAL), np.nan)
             x.append(r)
         x = np.asarray(x)
         good = np.isfinite(x).all(1)
@@ -377,7 +377,11 @@ def classification(*, per_class=8, n_poses=10, noise=5e-9, seed=0):
 
 
 def run_case_features(method, obj, *, seed, n_poses, noise):
-    """Signed log features of the isotropic part on the evaluation axis."""
+    """Log features of the isotropic part: spectrum for the FD family, decay for TD-MPT.
+
+    The pulse method is judged on what it measures. Its absolute spectrum is often
+    refused, and that refusal says nothing about its ability to separate materials.
+    """
     ex, periods = excitation(method)
     bench = make_bench(method, noise=noise)
     scan = simulate_scan(bench, ex, obj, POSITION, scan_poses(n_poses, seed=500+seed), periods=periods, seed=seed)
@@ -388,6 +392,11 @@ def run_case_features(method, obj, *, seed, n_poses, noise):
         cal = ideal_calibration(bench, f)
     try:
         r = process(scan, ex, INVERSE, calibration=cal, dc_limit=0, saturation_v=.99, position_m=POSITION)
+        if method == "TD-MPT":
+            m, ok = to_td(r, TD_EVAL)
+            if not ok.all():
+                return None
+            return np.log(np.maximum(np.trace(m, axis1=1, axis2=2)/3, 1e-9))
         m, ok = to_fd(r, FD_EVAL)
         if not ok.all():
             return None
@@ -528,8 +537,8 @@ def markdown(out):
         c = out.get(key)
         if not c or "methods" not in c:
             continue
-        lines += ["", f"## Material classification ({key})", "", f"Synthetic spheres. {c['split']}. `dropped` counts specimens for which the method "
-                  "refused the spectrum; accuracy is over the rest.", "",
+        lines += ["", f"## Material classification ({key})", "", f"Synthetic spheres. {c['split']}. FD family: spectrum features; TD-MPT: "
+                  "decay features. `dropped` counts refused specimens; accuracy is over the rest.", "",
                   "| Method | balanced accuracy | macro F1 | specimens | dropped |", "|---|---|---|---|---|"]
         for m, r in c["methods"].items():
             lines.append(f"| {m} | {_fmt(r['balanced_accuracy'])} | {_fmt(r['macro_f1'])} | {r['specimens']} | {r['dropped']} |")
