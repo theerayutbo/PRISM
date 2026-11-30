@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .conventions import axis, positive
-from .fd_inversion import ratio_statistics
+from .fd_inversion import ratio_statistics, with_quantisation
 
 
 # ---------------------------------------------------------------- tone selection
@@ -52,7 +52,7 @@ def second_order_hits(bins):
 
 
 def select_bins(targets_hz, *, sample_rate_hz, samples, odd_only=True, relative_tolerance=.08,
-                avoid_collisions=True):
+                avoid_collisions=True, min_hz=0.0):
     """Snap target frequencies to distinct bins, preferring few third-order hits.
 
     Returns (bins, relative snapping error). Frequencies below one bin or above
@@ -63,17 +63,18 @@ def select_bins(targets_hz, *, sample_rate_hz, samples, odd_only=True, relative_
     f0 = fs/samples
     if f[-1] > .4*fs:
         raise ValueError("highest tone is too close to Nyquist")
+    first = max(1, int(np.ceil(min_hz/f0*(1-1e-9))))
     chosen, err = [], []
     for t in f:
         ideal = t/f0
         lo, hi = ideal*(1-relative_tolerance), ideal*(1+relative_tolerance)
-        cand = [k for k in range(max(1, int(np.floor(lo))), int(np.ceil(hi))+1)
+        cand = [k for k in range(max(first, int(np.floor(lo))), int(np.ceil(hi))+1)
                 if (k % 2 == 1 or not odd_only) and k not in chosen]
         near = [k for k in cand if lo <= k <= hi]
         if not near:
             # Coarse bins at low frequency: take the closest allowed one, up to a
             # factor of two away. Beyond that the request cannot be honoured.
-            wide = [k for k in range(1, int(2*ideal)+2)
+            wide = [k for k in range(first, int(2*ideal)+2)
                     if (k % 2 == 1 or not odd_only) and k not in chosen and k < samples*.4]
             if not wide:
                 raise ValueError("too many tones for the available bins")
@@ -325,11 +326,12 @@ def leakage(spectrum_periods, bins):
 
 
 def analyse(record, design, *, settle_periods=1, saturation_v=None, min_current_a=1e-9,
-            max_skirt=1e-2, max_phase_drift=1e-2):
+            max_skirt=1e-2, max_phase_drift=1e-2, max_distortion=3e-3):
     """Current-normalised impedance per tone with noise, distortion and leakage evidence.
 
     `quality_ok` requires no saturation, coherence inside the limits, and no
-    statistically significant even-order distortion above one percent.
+    statistically significant distortion line above `max_distortion` (amplitude ratio
+    to the rms tone). Third-order products that land on excited tones are not visible.
     """
     if len(record.t_s) != design.samples or not np.isclose(record.sample_rate_hz, design.sample_rate_hz, rtol=1e-9):
         raise ValueError("record does not match the design; coherent sampling is lost")
@@ -344,6 +346,7 @@ def analyse(record, design, *, settle_periods=1, saturation_v=None, min_current_
     s = np.empty((len(b), v.shape[0]))
     for j, k in enumerate(b):
         z[j], s[j] = ratio_statistics(v[:, :, k], i[:, k])
+    s = with_quantisation(s, record, np.abs(i[:, b].mean(0))[:, None], design.samples)
     sem_i = i.std(0, ddof=1)/np.sqrt(p)
     sem_v = v.std(1, ddof=1)/np.sqrt(p)
     leak = leakage(i, b)
@@ -357,7 +360,7 @@ def analyse(record, design, *, settle_periods=1, saturation_v=None, min_current_
     for name, d in [("current", dist_i)]+[(f"rx{c}", d) for c, d in enumerate(dist_v)]:
         for order in ("even", "odd"):
             q = d[order]
-            if q["worst_ratio"] is not None and q["worst_ratio"] > .01 and q["worst_snr"] > 6:
+            if q["worst_ratio"] is not None and q["worst_ratio"] > max_distortion and q["worst_snr"] > 6:
                 reasons.append(f"{order}_order_distortion_{name}")
     return {"frequency_hz": design.frequency_hz, "z_ohm": z, "sigma_ohm": s, "pose": record.pose,
             "current_a": np.abs(i[:, b].mean(0)), "snr": np.abs(z)/np.maximum(s*np.sqrt(2), 1e-300),

@@ -39,16 +39,41 @@ def excitation(method):
                                "rx_pole_hz": 4e5, "width_s": 2e-4, "drive_v": 1.5, "sample_rate_hz": 125e6/64}), 24
 
 
-def match_air(pose, air, *, max_distance_m, max_angle_deg):
-    """Nearest recorded air pose inside explicit limits."""
+BACKGROUND_TOLERANCE = (.01, 2.0)      # metres, degrees
+MAX_AIR_AGE_NS = 60_000_000_000
+
+
+def match_air(pose, window_ns, air, *, tolerance=BACKGROUND_TOLERANCE, max_age_ns=MAX_AIR_AGE_NS):
+    """Nearest earlier air record inside explicit limits; its own pose is kept.
+
+    The air pose is never overwritten. The engine is told the tolerance and reports the
+    gap it used. Valid only where the background varies slowly, which the mock bench
+    guarantees and a real bench has to demonstrate with a background map.
+    """
     best = None
     for p, rec in air:
+        end = rec.metadata["window_ns"][1]
+        if end >= window_ns[0] or window_ns[0]-end > max_age_ns:
+            continue
         d, a = float(np.linalg.norm(p[:3, 3]-pose[:3, 3])), angle_deg(p, pose)
-        if d <= max_distance_m and a <= max_angle_deg and (best is None or d < best[0]):
-            best = (d, rec)
+        if d <= tolerance[0] and a <= tolerance[1] and (best is None or d < best[0]):
+            best = (d, replace(rec.record, pose=p))
     if best is None:
         raise ValueError("no matched air background")
     return best
+
+
+CHILD_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "VIRTUAL_ENV", "PYTHONPATH",
+             "PYTHONDONTWRITEBYTECODE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+
+
+def child_env(**forced):
+    """Minimal environment for mock children: operator settings and secrets stay out."""
+    env = {k: os.environ[k] for k in CHILD_ENV if k in os.environ}
+    env.update(RP_MODE="mock", RP_ALLOW_TX="false", RP_ALLOW_RX="false", RP_ALLOW_SCPI="false", SPATIAL_MODE="mock",
+               SPATIAL_ALLOW_CAMERA="false")
+    env.update(forced)
+    return env
 
 
 async def run(output_dir, spatial_python, *, windows=14, interval_s=.35, methods=METHODS):
@@ -60,9 +85,8 @@ async def run(output_dir, spatial_python, *, windows=14, interval_s=.35, methods
     raw.mkdir()
     poses_dir.mkdir()
     clock = uuid.uuid4().hex
-    env = dict(os.environ, PRISM_MOCK_OUTPUT_DIR=str(raw), PRISM_MOCK_CLOCK_ID=clock, PRISM_MOCK_POSE_DIR=str(poses_dir))
-    spatial_env = dict(os.environ, SPATIAL_MODE="mock", SPATIAL_ALLOW_CAMERA="false", SPATIAL_OUTPUT_DIR=str(poses_dir),
-                       SPATIAL_CLOCK_ID=clock)
+    env = child_env(PRISM_MOCK_OUTPUT_DIR=str(raw), PRISM_MOCK_CLOCK_ID=clock, PRISM_MOCK_POSE_DIR=str(poses_dir))
+    spatial_env = child_env(SPATIAL_OUTPUT_DIR=str(poses_dir), SPATIAL_CLOCK_ID=clock)
     wave = StdioServerParameters(command=sys.executable, args=["-m", "prism.mock_waveform_server"], env=env)
     spatial = StdioServerParameters(command=str(spatial_python), args=["-m", "spatial_tracking_mcp.server"], env=spatial_env)
     report = {"schema": "prism.unified-integration/1.0", "synthetic_only": True, "physical_accuracy_validated": False,
@@ -121,16 +145,16 @@ async def run(output_dir, spatial_python, *, windows=14, interval_s=.35, methods
                 if not all(not r.metadata["specimen_present"] for _, r, _ in air) or not all(
                         r.metadata["specimen_present"] for _, r, _ in sample):
                     raise RuntimeError("specimen state mismatch")
-                bank = [(p, r.record) for p, r, _ in air]
+                bank = [(p, r) for p, r, _ in air]
                 scan, dist = [], []
                 for pose, rec, _ in sample:
                     try:
-                        d, b = match_air(pose, bank, max_distance_m=.02, max_angle_deg=5.0)
+                        d, b = match_air(pose, rec.metadata["window_ns"], bank)
                     except ValueError as exc:
                         bad_sample.append(str(exc))
                         continue
                     dist.append(d)
-                    scan.append(PoseCapture(pose, replace(rec.record, pose=pose), replace(b, pose=pose)))
+                    scan.append(PoseCapture(pose, replace(rec.record, pose=pose), b))
                 report["methods"][m] = reconstruct(m, ex, scan, dist, bad_air+bad_sample)
             stop = await stop_controller(client).stop()
             before = len(list(raw.glob("*.npz")))
@@ -163,10 +187,13 @@ def reconstruct(method, ex, scan, distances, rejected):
     if method != "TD-MPT":
         b = Bench(FORWARD, Front(sample_rate_hz=FS, rx_bandwidth_hz=4e5), PAIR, (0.,))
         cal = ideal_calibration(b, ex.design.frequency_hz)
-    r = process(scan, ex, INVERSE, position_m=POSITION, calibration=cal, dc_limit=0, saturation_v=.99, max_condition=1e4)
+    r = process(scan, ex, INVERSE, position_m=POSITION, calibration=cal, dc_limit=0, saturation_v=.99, max_condition=1e4,
+                background_tolerance=BACKGROUND_TOLERANCE)
     f = np.geomspace(3e3, 1.5e4, 10)
     from .unified import MPTResult, to_fd
-    m, _ = to_fd(r, f)
+    m, ok = to_fd(r, f)
+    if not ok.all():
+        return dict(out, status="OUTSIDE_SUPPORTED_BAND")
     c = compare(MPTResult(r.method, "fd", f, m, None, "table"), from_truth(mock_object(), f), domain="fd")
     return dict(out, status="RECONSTRUCTED", condition=float(np.max(np.asarray(r.quality["condition"], float))),
                 median_relative_tensor_error=c["median_relative_tensor_error"],
@@ -179,7 +206,7 @@ def check(report):
     for m, r in report["methods"].items():
         if r["status"] != "RECONSTRUCTED" or r["accepted"] < 8 or r["coverage"]["rank"] != 6:
             raise AssertionError(f"{m}: insufficient usable data {r}")
-        if not r["median_relative_tensor_error"] < .5:
+        if not r["median_relative_tensor_error"] < .25:
             raise AssertionError(f"{m}: reconstruction failed {r['median_relative_tensor_error']}")
     s = report["stop"]
     if s["status"] != "MOCK_STOPPED" or s["output_off_confirmed"] or not (

@@ -13,20 +13,25 @@ from .fd_inversion import scaled_observations
 from .physics_validator import quality
 
 CRITERIA = {
-    "poses": "at least min_poses accepted poses",
+    "poses": "at least min_poses distinct poses (repeats of a pose count once)",
     "rank": "design matrix has rank 6",
-    "condition": "noise-weighted condition number within max_condition",
+    "condition": "noise-weighted condition number within max_condition at every axis point",
     "residual": "normalised fit residual within max_residual at every axis point",
-    "holdout": "poses left out of the fit are predicted within max_residual",
-    "uncertainty": "median stated noise-only uncertainty within max_relative_noise",
-    "stability": "tensor change within max_relative_change for stable_checks consecutive updates",
-    "coverage": "field-direction coverage within min_coverage",
-    "signal": "no unresolved signal warning (saturation, distortion, leakage, clock)",
+    "holdout": "distinct poses left out of the fit are predicted within max_residual at every axis point",
+    "uncertainty": "stated noise-only uncertainty within max_relative_noise at every axis point",
+    "stability": "tensor change within max_relative_change at every axis point, for stable_checks consecutive "
+                 "updates with new poses while every other criterion holds",
+    "coverage": "field-direction coverage at least min_coverage",
+    "signal": "no unresolved signal warning and no repeated observation",
 }
 
 
 @dataclass
 class SufficiencyGate:
+    """Same thresholds style as prism.scan_monitor, for any axis (frequency or gate).
+
+    The default limits are engineering settings. They are not calibrated probabilities.
+    """
     min_poses: int = 12
     max_condition: float = 200.0
     max_residual: float = 2.0
@@ -35,12 +40,13 @@ class SufficiencyGate:
     stable_checks: int = 3
     min_coverage: float = 0.35
     holdout_every: int = 4
+    min_axis_points: int = 3
     _previous: np.ndarray | None = field(default=None, repr=False)
     _streak: int = 0
     _count: int = 0
 
     def __post_init__(self):
-        if self.min_poses < 7 or self.stable_checks < 1 or self.holdout_every < 2:
+        if self.min_poses < 7 or self.stable_checks < 1 or self.holdout_every < 2 or self.min_axis_points < 1:
             raise ValueError("invalid sample requirements")
         for v in (self.max_condition, self.max_residual, self.max_relative_noise, self.max_relative_change):
             if not np.isfinite(v) or v <= 0:
@@ -48,17 +54,28 @@ class SufficiencyGate:
         if not 0 <= self.min_coverage <= 1:
             raise ValueError("coverage must be within 0 to 1")
 
-    def evaluate(self, observations, sigma, design, channels, *, warnings=()):
-        """observations, sigma: (A, P*C) calibrated y = design @ m, real or complex.
+    def reset(self):
+        self._previous, self._streak, self._count = None, 0, 0
 
-        Holdout uses every `holdout_every`-th pose, fixed by order of arrival.
-        """
+    def evaluate(self, observations, sigma, design, channels, *, warnings=()):
+        """observations, sigma: (A, P*C) calibrated y = design @ m, real or complex."""
         y, s = np.asarray(observations), np.asarray(sigma, float)
         a = np.asarray(design, float)
-        poses = len(a)//channels
+        if type(channels) is not int or channels < 1 or a.ndim != 2 or a.shape[1] != 6 or len(a) % channels:
+            raise ValueError("design must be (P*C, 6)")
+        if y.ndim != 2 or y.shape != s.shape or y.shape[1] != len(a):
+            raise ValueError("observations must be (A, P*C)")
+        if len(y) < self.min_axis_points:
+            raise ValueError("too few axis points for a sufficiency decision")
+        if not (np.isfinite(y).all() and np.isfinite(a).all() and np.all(np.isfinite(s) & (s > 0))):
+            raise ValueError("finite data and positive sigma required")
+        total = len(a)//channels
+        group, repeated = _distinct_poses(a, y, channels)
+        poses = int(group.max())+1 if total else 0
+        warnings = sorted(set(warnings) | ({"repeated_observation"} if repeated else set()))
         out = {k: {"pass": False, "value": None, "limit": None, "meaning": v} for k, v in CRITERIA.items()}
-        out["poses"].update(value=poses, limit=self.min_poses)
-        out["signal"].update(value=sorted(set(warnings)), limit=[])
+        out["poses"].update(value=poses, limit=self.min_poses, supplied=total)
+        out["signal"].update(value=warnings, limit=[])
         out["signal"]["pass"] = not warnings
         cov = direction_coverage(a)
         out["coverage"].update(value=cov, limit=self.min_coverage)
@@ -68,23 +85,23 @@ class SufficiencyGate:
         out["condition"]["limit"] = self.max_condition
         out["residual"]["limit"] = out["holdout"]["limit"] = self.max_residual
         out["uncertainty"]["limit"] = self.max_relative_noise
-        out["stability"]["limit"] = self.max_relative_change
-        rank = int(np.linalg.matrix_rank(a)) if len(a) else 0
+        out["stability"].update(limit=self.max_relative_change, streak=0, required=self.stable_checks)
+        rank = int(np.linalg.matrix_rank(a)) if total else 0
         out["rank"].update(value=rank)
         out["rank"]["pass"] = rank == 6
         if rank < 6:
-            self._streak = 0
+            self.reset()
             return self._finish(out)
-        pose_of = np.repeat(np.arange(poses), channels)
-        hold = pose_of % self.holdout_every == self.holdout_every-1
+        # Holdout is chosen by distinct pose, so copies can never sit on both sides.
+        hold = np.repeat(group % self.holdout_every == self.holdout_every-1, channels)
         tensors, rel, res, held, cond = [], [], [], [], []
         for k in range(len(y)):
             q = quality(a, y[k], s[k], max_condition=1e12, max_normalized_rms=self.max_residual)
-            if q["tensor"] is None:
-                self._streak = 0
+            if q["tensor"] is None or q["normalized_residual_rms"] is None:
+                self.reset()
                 return self._finish(out)
-            tensors.append(q["tensor"])
-            rel.append(np.linalg.norm(q["component_std_noise_only"])/max(np.linalg.norm(pack(q["tensor"])), 1e-300))
+            tensors.append(pack(q["tensor"]))
+            rel.append(np.linalg.norm(q["component_std_noise_only"])/max(np.linalg.norm(tensors[-1]), 1e-300))
             res.append(q["normalized_residual_rms"])
             cond.append(q["condition"])
             b = a[~hold]
@@ -95,25 +112,33 @@ class SufficiencyGate:
                 var = np.sum((a[hold]@(vh.T/sv))**2, axis=1)+s[k][hold]**2
                 d = np.abs(a[hold]@m-y[k][hold])**2/var
                 held.append(np.sqrt(np.mean(d)/(2 if np.iscomplexobj(y) else 1)))
-        worst = lambda v: float(np.max(v)) if len(v) and all(x is not None for x in v) else None   # noqa: E731
-        out["condition"].update(value=worst(cond))
-        out["condition"]["pass"] = worst(cond) is not None and worst(cond) <= self.max_condition
-        out["residual"].update(value=worst(res))
-        out["residual"]["pass"] = worst(res) is not None and worst(res) <= self.max_residual
-        out["holdout"].update(value=worst(held))
-        out["holdout"]["pass"] = len(held) == len(y) and worst(held) <= self.max_residual
-        out["uncertainty"].update(value=float(np.median(rel)))
-        out["uncertainty"]["pass"] = float(np.median(rel)) <= self.max_relative_noise
-        v = np.concatenate([np.atleast_1d(pack(t)) for t in tensors])
+        for key, values, limit in (("condition", cond, self.max_condition), ("residual", res, self.max_residual),
+                                   ("uncertainty", rel, self.max_relative_noise)):
+            out[key]["value"] = float(np.max(values))
+            out[key]["pass"] = out[key]["value"] <= limit
+        if len(held) == len(y):
+            out["holdout"]["value"] = float(np.max(held))
+            out["holdout"]["pass"] = out["holdout"]["value"] <= self.max_residual
+        v = np.asarray(tensors)
+        others = all(c["pass"] for k, c in out.items() if k != "stability")
         change = None
-        if self._previous is not None and self._previous.shape == v.shape and poses > self._count:
-            change = float(np.linalg.norm(v-self._previous)/np.linalg.norm(v))
+        same_axis = self._previous is not None and self._previous.shape == v.shape
+        if same_axis:
+            change = float(np.max(np.linalg.norm(v-self._previous, axis=1)/np.linalg.norm(v, axis=1)))
+        if not same_axis or poses < self._count:
+            self._streak = 0
+        elif poses == self._count:
+            # No new pose: the streak may be kept only if nothing changed at all.
+            if change > 1e-9:
+                self._streak = 0
+        else:
             self._streak = self._streak+1 if change <= self.max_relative_change else 0
-        elif self._previous is not None and poses == self._count:
-            change = 0.0        # same data again never counts as a new stable check
+        if not others:
+            self._streak = 0
         self._previous, self._count = v, poses
-        out["stability"].update(value=change, streak=self._streak, required=self.stable_checks)
-        out["stability"]["pass"] = self._streak >= self.stable_checks
+        out["stability"].update(value=change, streak=self._streak)
+        out["stability"]["pass"] = bool(change is not None and change <= self.max_relative_change
+                                        and self._streak >= self.stable_checks)
         return self._finish(out)
 
     @staticmethod
@@ -127,6 +152,25 @@ class SufficiencyGate:
     def evaluate_spectrum(self, spectrum, probe, position_m, *, warnings=()):
         y, s = scaled_observations(spectrum)
         return self.evaluate(y, s, probe.design(position_m, spectrum.poses), spectrum.z_ohm.shape[2], warnings=warnings)
+
+
+def _distinct_poses(design, observations, channels):
+    """Group index per pose (equal field geometry shares a group) and a repeat flag.
+
+    The flag is set when two poses carry exactly the same observation, which a real
+    noisy measurement cannot produce.
+    """
+    total = len(design)//channels
+    blocks = design.reshape(total, -1)
+    scale = np.max(np.abs(blocks)) if total else 1.0
+    keys = np.round(blocks/scale*1e9).astype(np.int64)
+    group = np.empty(total, int)
+    seen = {}
+    for k in range(total):
+        group[k] = seen.setdefault(keys[k].tobytes(), len(seen))
+    data = np.swapaxes(observations.reshape(len(observations), total, channels), 0, 1).reshape(total, -1)
+    repeated = len({d.tobytes() for d in np.ascontiguousarray(data)}) < total
+    return group, bool(repeated)
 
 
 def direction_coverage(design):

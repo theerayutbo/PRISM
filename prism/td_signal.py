@@ -43,9 +43,8 @@ def time_zero(t_s, current_a, *, search_start_s=0.0, high=0.8, low=0.2):
     """Turn-off end from the falling current edge.
 
     A line is fitted through the samples between `high` and `low` of the peak and
-    extrapolated to zero. Returns (t0, fall_time, peak). Raises if fewer than two
-    samples resolve the edge; in that case use a faster sample rate or a separate
-    trigger measurement rather than a guess.
+    extrapolated to zero. Returns (t0, fall_time, peak). With no sample inside the edge
+    the result is only known to about a sample; `extract` reports that resolution.
     """
     t, i = np.asarray(t_s, float), np.asarray(current_a, float)
     if t.shape != i.shape or t.ndim != 1:
@@ -64,8 +63,6 @@ def time_zero(t_s, current_a, *, search_start_s=0.0, high=0.8, low=0.2):
         raise ValueError("current does not turn off inside the record")
     first = below[0]
     idx = np.arange(last, first+1)
-    if len(idx) < 2:
-        raise ValueError("turn-off edge is not resolved by the sampling")
     # Use interior samples when available; the corner samples bend the line.
     use = idx[1:-1] if len(idx) >= 4 else idx
     slope, icpt = np.polyfit(t[use], y[use], 1)
@@ -74,8 +71,22 @@ def time_zero(t_s, current_a, *, search_start_s=0.0, high=0.8, low=0.2):
     return float(-icpt/slope), float(-peak/slope), peak
 
 
+def quantisation_v(record):
+    """Extra per-sample error in volts at the coil that repeats cannot show.
+
+    Identical repeats carry identical rounding errors. If the single-shot scatter is
+    below half an LSB the converter is not dithered and LSB/sqrt(12) is returned;
+    otherwise the rounding error is already part of the scatter and 0 is returned.
+    """
+    lsb = record.meta.get("adc_lsb_v")
+    if lsb is None or record.rx_v.shape[1] < 2:
+        return 0.0
+    scatter = float(np.median(np.std(record.rx_v, axis=1, ddof=1)))
+    return float(lsb/np.sqrt(12)/record.rx_gain) if scatter < .5*lsb else 0.0
+
+
 def extract(record, *, half_samples, saturation_v, holdoff_s, air=None, air_after=None,
-            max_air_drift=None, time_zero_s=None, min_repeats=2):
+            max_air_drift=None, time_zero_s=None, min_repeats=2, pose_tolerance=(1e-9, 1e-5)):
     """Transient from a RawRecord of bipolar periods, optionally minus matched air.
 
     saturation_v: ADC volts treated as clipped. `holdoff_s` is added after the last
@@ -119,8 +130,8 @@ def extract(record, *, half_samples, saturation_v, holdoff_s, air=None, air_afte
             c = np.any(np.abs(other.rx_v) >= limit, axis=(0, 1))
             clipped |= c[:half_samples] | c[half_samples:]
     if air is not None:
-        if not np.allclose(air.pose, record.pose, atol=1e-9):
-            raise ValueError("background pose does not match")
+        from .fd_inversion import check_background_pose
+        check_background_pose(record.pose, air.pose, pose_tolerance)
         b, bs, _ = reduce(air)
         if air_after is not None:
             a, as_, _ = reduce(air_after)
@@ -130,6 +141,13 @@ def extract(record, *, half_samples, saturation_v, holdoff_s, air=None, air_afte
                 raise ValueError("background drift exceeds budget; repeat air")
             b, bs = (a+b)/2, np.sqrt(as_**2+bs**2)/2
         v, sem = v-b, np.sqrt(sem**2+bs**2)
+    quant = np.sqrt(sum(quantisation_v(r)**2 for r in (record, air, air_after) if r is not None))
+    # Samples strictly inside the falling edge decide how well time zero is known.
+    dt = float(t[1]-t[0])
+    level = np.abs(current)/peak
+    end = int(np.searchsorted(t, t0))
+    inside = int(np.sum((level[:end+1] > .2) & (level[:end+1] < .8) & (t[:end+1] > t0-10*dt)))
+    resolution = dt/np.sqrt(12)/(1+inside)
     off_clipped = np.flatnonzero(clipped & (t > t0))
     recovery = (t[off_clipped[-1]]-t0) if len(off_clipped) else 0.0
     # Every on-time sample is unusable; the last clipped sample sets recovery.
@@ -138,7 +156,8 @@ def extract(record, *, half_samples, saturation_v, holdoff_s, air=None, air_afte
                      {"repeats": repeats, "clipped_off_time_samples": int(len(off_clipped)),
                       "recovery_s": float(max(recovery, 0.0)), "air_drift_v": drift,
                       "common_mode_rms_v": float(np.sqrt(np.mean(common**2))),
-                      "background_subtracted": air is not None})
+                      "background_subtracted": air is not None, "quantisation_v": float(quant),
+                      "edge_samples": inside, "time_zero_resolution_s": float(np.hypot(resolution, t0_std if np.isfinite(t0_std) else 0.0))})
 
 
 def measured_pulse(transients, *, floor=5e-3):
@@ -225,7 +244,9 @@ def apply_gates(tr, edges, *, min_samples=1):
         raise ValueError("no usable gate after recovery and holdoff")
     u = np.asarray(used)
     v, s = np.asarray(rows_v).T, np.asarray(rows_s).T
+    # Undithered rounding does not average down over repeats or over a slow decay.
+    s = np.sqrt(s**2+tr.diagnostics.get("quantisation_v", 0.0)**2)
     if np.any(s <= 0):
-        floor = np.max(s) if np.max(s) > 0 else np.max(np.abs(v))*1e-12+1e-300
-        s = np.where(s > 0, s, floor*1e-3)
+        # A gate with no visible scatter is not a perfect gate: give it the worst sigma.
+        s = np.where(s > 0, s, np.max(s) if np.max(s) > 0 else np.max(np.abs(v))*1e-9+1e-300)
     return Gates(u, u.mean(1), v, s, np.asarray(counts))

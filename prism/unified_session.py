@@ -4,7 +4,6 @@ One pose per step: choose waveform and pose, simulate raw records, reconstruct, 
 sufficiency, recommend what to do next. No hardware, camera or network access. The
 producer owns the stop decision; a browser only displays it.
 """
-from dataclasses import replace
 import json
 from pathlib import Path
 import threading
@@ -12,12 +11,12 @@ import threading
 import numpy as np
 
 from .conventions import pack
-from .fd_inversion import apply_calibration, stack, subtract
+from .fd_inversion import apply_calibration, stack
 from .simulate import scan_poses
 from .sufficiency import SufficiencyGate, direction_coverage
-from .unified import (MPTResult, _fd_rows, _plain, converted_std, from_fem, ideal_calibration, process,
-                      simulate_scan, to_fd, to_td)
-from .fem_reference import FEMSweep
+from .fd_inversion import STRICT_POSE
+from .unified import (MPTResult, _fd_rows, _plain, converted_std, from_reference, ideal_calibration, process,
+                      record_evidence, simulate_scan, to_fd, to_td)
 from .unified_benchmark import (EXCITED, INVERSE, PAIR, POSITION, excitation, make_bench, objects,
                                 sphere_truth)
 from .waveform_model import Candidate, Constraints, Scene, entry_from_spectrum
@@ -85,8 +84,9 @@ class UnifiedSession:
         self.reference = None
         if reference:
             w = np.geomspace(2e3, 1.2e6, 80)
-            self.reference = replace(from_fem(FEMSweep(w, self.obj(w), np.zeros((3, 3)), object_name)), frame_id="table")
-            self.reference_label = (f"FEM reference: {self.obj.source}" if object_name.startswith("fem_")
+            self.reference = self.obj.fem if self.obj.fem is not None else from_reference(
+                w, self.obj(w), case_id=object_name, source=self.obj.source, dc_limit=0)
+            self.reference_label = (f"FEM reference: {self.obj.source}" if self.reference.method == "FEM-MPT"
                                     else f"Reference: {self.obj.source} (not an FEM run)")
         self._result = None
         self._last = None
@@ -134,12 +134,13 @@ class UnifiedSession:
         scan = self.scans[method]
         warnings = []
         if method == "TD-MPT":
-            state = self._td_gate(ex)
+            warnings = sorted({w for c in scan for r in (c.sample, c.air) for w in record_evidence(ex, r)["reasons"]})
+            state = self._td_gate(ex, warnings)
         else:
             f = [t.frequency_hz for t in ex.design] if method == "FD-MPT" else (
                 ex.design.frequency_hz if method == "MS-MPT" else ex.analysis_hz)
             cal = ideal_calibration(bench, f)
-            rows, evidence, conf = _fd_rows(scan, ex, 1, .99)
+            rows, evidence, conf, _ = _fd_rows(scan, ex, 1, .99, STRICT_POSE)
             warnings = sorted({w for e in evidence for w in e["reasons"]})
             spec = apply_calibration(stack(rows, confidence=conf), cal)
             state = self.gates[method].evaluate_spectrum(spec, INVERSE, POSITION, warnings=warnings)
@@ -155,7 +156,7 @@ class UnifiedSession:
                 self._result = None
                 self.log[-1]["note"] = str(exc)
 
-    def _td_gate(self, ex):
+    def _td_gate(self, ex, warnings):
         from .td_mpt import assemble
         from .td_signal import apply_gates, extract, log_gates
         d = ex.design
@@ -166,12 +167,16 @@ class UnifiedSession:
             ref.append(tr.reference_a)
         data = assemble(gates, [c.pose for c in self.scans["TD-MPT"]], ref)
         y, s = data.scaled()
-        return self.gates["TD-MPT"].evaluate(y, s, INVERSE.design(POSITION, data.poses), 1)
+        return self.gates["TD-MPT"].evaluate(y, s, INVERSE.design(POSITION, data.poses), 1,
+                                             warnings=warnings)
 
     def _decide(self, method):
         plan = self.planner.status()
-        if self._gate_state["sufficient"]:
+        if self._gate_state["sufficient"] and self._result is not None:
             self.decision = {"action": "STOP_SUFFICIENT", "reason": "all_sufficiency_criteria_passed"}
+        elif self._gate_state["sufficient"]:
+            # Data look sufficient but no tensor came out of them: that is a fault.
+            self.decision = {"action": "REVIEW", "reason": "reconstruction_failed"}
         elif self._warnings[method]:
             self.decision = {"action": "REVIEW", "reason": "signal_warning"}
         elif plan["action"] == "STOP_BUDGET":
@@ -191,7 +196,7 @@ class UnifiedSession:
         if self.decision["action"] == "MEASURE":
             s["recommendation"] = self.recommend()
         if self.log:
-            s["plan"] = {k: v for k, v in self._plan.items()}
+            s["plan"] = {("model_action" if k == "action" else k): v for k, v in self._plan.items()}
             p = np.array([self.pool[e["pose_index"]] for e in self.log])
             s["coverage"] = {"direction": direction_coverage(INVERSE.design(POSITION, p)),
                              "span_mm": (1e3*np.ptp(p[:, :3, 3], axis=0)).tolist(), "poses": len(p)}
@@ -236,31 +241,39 @@ class UnifiedSession:
     def _result_panels(self):
         r = self._result
         out = {"result": {"method": r.method, "condition": r.quality["condition"],
-                          "relaxation_fit": None if r.model is None else r.model.diagnostics["relative_residual"]}}
+                          "relaxation": r.quality.get("relaxation"), "decay_complete": r.quality.get("decay_complete")}}
         f = np.geomspace(max(r.band[0], 2*np.pi*400), r.band[1], 40)/(2*np.pi)
-        m, _ = to_fd(r, f)
-        std = converted_std(r, f, domain="fd")
-        rep = r.eigen() if r.domain == "fd" else MPTResult(r.method, "fd", f, m, std, "table").eigen()
-        d = rep["frame"]
+        d = r.eigen()["frame"]
 
         def principal(x):
             return np.diagonal(d.T[None]@x@d[None], axis1=1, axis2=2)
-        lam = principal(m)
-        band = None if std is None else np.sqrt(np.sum(std**2, axis=1)/6)
-        out["mpt"] = {"x": f.tolist(), "re": (lam.real*1e6).T.tolist(), "im": (lam.imag*1e6).T.tolist(), "unit": "cm^3",
-                      "std": None if band is None else (band*1e6).tolist(), "domain": r.domain,
-                      "points_x": r.axis.tolist() if r.domain == "fd" else [],
-                      "points_re": (principal(r.tensors).real*1e6).T.tolist() if r.domain == "fd" else [],
-                      "points_im": (principal(r.tensors).imag*1e6).T.tolist() if r.domain == "fd" else [],
-                      "common_frame_supported": rep["common_frame_supported"]}
-        if self.reference is not None:
-            g, _ = to_fd(self.reference, f)
-            q = principal(g)
-            out["reference"] = {"label": self.reference_label, "re": (q.real*1e6).T.tolist(), "im": (q.imag*1e6).T.tolist(),
-                                "median_relative_error": float(np.median(
-                                    np.linalg.norm(m-g, axis=(1, 2))/np.linalg.norm(g, axis=(1, 2))))}
+        try:
+            m, _ = to_fd(r, f)
+            std = converted_std(r, f, domain="fd")
+            rep = r.eigen() if r.domain == "fd" else MPTResult(r.method, "fd", f, m, std, "table").eigen()
+            lam = principal(m)
+            band = None if std is None else np.sqrt(np.sum(std**2, axis=1)/6)
+            out["mpt"] = {"x": f.tolist(), "re": (lam.real*1e6).T.tolist(), "im": (lam.imag*1e6).T.tolist(),
+                          "unit": "cm^3", "std": None if band is None else (band*1e6).tolist(), "domain": r.domain,
+                          "points_x": r.axis.tolist() if r.domain == "fd" else [],
+                          "points_re": (principal(r.tensors).real*1e6).T.tolist() if r.domain == "fd" else [],
+                          "points_im": (principal(r.tensors).imag*1e6).T.tolist() if r.domain == "fd" else [],
+                          "common_frame_supported": rep["common_frame_supported"]}
+            if self.reference is not None:
+                g, _ = to_fd(self.reference, f)
+                q = principal(g)
+                out["reference"] = {"label": self.reference_label, "re": (q.real*1e6).T.tolist(),
+                                    "im": (q.imag*1e6).T.tolist(), "method": self.reference.method,
+                                    "median_relative_error": float(np.median(
+                                        np.linalg.norm(m-g, axis=(1, 2))/np.linalg.norm(g, axis=(1, 2))))}
+        except ValueError as exc:
+            out["mpt_refused"] = str(exc)
         t = np.geomspace(1/r.band[1], 1/r.band[0], 40)
-        decay, _ = to_td(r, t)
+        try:
+            decay, _ = to_td(r, t)
+        except ValueError as exc:
+            out["decay_refused"] = str(exc)
+            return out
         ts = converted_std(r, t, domain="td")
         out["decay"] = {"x": (t*1e6).tolist(), "y": (principal(decay)*1e6).T.tolist(), "unit": "cm^3/s",
                         "std": None if ts is None else (np.sqrt(np.sum(ts**2, axis=1)/6)*1e6).tolist(),
@@ -314,14 +327,21 @@ class SessionRunner:
         while not self._stop.is_set():
             with self._lock:
                 session, gen = self._session, self._generation
+            if getattr(session, "failed", None) is not None:
+                self._stop.wait(.5)
+                continue
             try:
                 moved = session.step()
                 state = session.snapshot()
             except Exception as exc:                      # fail closed and visible
-                state = dict(session.snapshot() if not session.log else {}, mode="mock", terminal=True,
-                             decision={"action": "STOP_ERROR", "reason": type(exc).__name__}, schema_version="2.0")
-                moved = False
+                # Keep the last complete view, withdraw its verdict and advice.
+                with self._lock:
+                    state = dict(self._state)
+                state.update(terminal=True, sufficiency=None, recommendation=None,
+                             decision={"action": "STOP_ERROR", "reason": type(exc).__name__})
                 session.decision = state["decision"]
+                session.failed = state
+                moved = False
             with self._lock:
                 if gen == self._generation:
                     self._state = state

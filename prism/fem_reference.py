@@ -1,7 +1,9 @@
 """Whole-sweep reader for MPT-Calculator output, for DSRF and FD-to-TD use.
 
 Complements prism.reference_bank, which imports exact frequency rows only.
-Nothing is solved, interpolated silently, or extrapolated. Upstream
+Nothing is solved here. Reading never interpolates. `interpolator` is an explicit helper
+for forward simulation; its low-frequency continuation and the optional `hold_above` are
+extrapolations and are documented there. Upstream
 MPT-Calculator is GPL-3.0: point this reader at a separate checkout. PRISM
 stores neither its code nor its data.
 
@@ -64,6 +66,9 @@ def read_sweep(data_dir, *, case_id, native_phasor="exp(-jwt)", native_units="m^
         if np.max(np.abs(raw.imag)) > 1e-12*max(np.max(np.abs(raw)), 1e-300):
             raise ValueError("N0 must be real")
         n0 = raw.real*(1e-9 if native_units == "mm^3" else 1.0)
+        if (not np.isfinite(n0).all() or np.linalg.norm(n0-n0.T) > 1e-6*max(np.linalg.norm(n0), 1e-300)
+                or np.linalg.norm(n0) > 100*scale):
+            raise ValueError("N0 is not a finite symmetric tensor of plausible size")
         n0 = (n0+n0.T)/2
         names.append("N0.csv")
     hashes = {n: hashlib.sha256((base/n).read_bytes()).hexdigest() for n in names}
@@ -109,13 +114,14 @@ def scale_sweep(sweep, *, size=1.0, conductivity=1.0):
                    derived=sweep.derived+(f"scaled size={s:g} conductivity={c:g}",))
 
 
-def interpolator(sweep, *, allow_low_frequency=True):
+def interpolator(sweep, *, allow_low_frequency=True, hold_above=False):
     """Shape-preserving log-frequency interpolation of M(w).
 
     Deliberately independent of DSRF, so a forward simulation built on it does not
     share the inverse model. Below the sweep the first row is continued with
     Re constant and Im proportional to w, the eddy-current low-frequency limit.
-    Above the sweep it raises.
+    Above the sweep it raises. hold_above=True instead repeats the last row: only for
+    wide-band forward simulation in which the receiver already suppresses that range.
     """
     from scipy.interpolate import PchipInterpolator
     x = np.log(sweep.omega)
@@ -128,7 +134,7 @@ def interpolator(sweep, *, allow_low_frequency=True):
         w = np.asarray(omega, float)
         if np.any(~np.isfinite(w)) or np.any(w < 0):
             raise ValueError("nonnegative angular frequency required")
-        if np.any(w > w1*(1+1e-9)):
+        if not hold_above and np.any(w > w1*(1+1e-9)):
             raise ValueError("frequency above the FEM sweep; extrapolation refused")
         low = w < w0
         if low.any() and not allow_low_frequency:

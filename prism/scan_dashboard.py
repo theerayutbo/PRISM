@@ -141,8 +141,17 @@ def main():
         runner=SessionRunner(waveform=args.unified_waveform,object_name=args.unified_object,
                              fem_root=args.mpt_calculator).start()
     class Handler(BaseHTTPRequestHandler):
+        timeout=10  # an idle connection must not block the single-threaded server
+        def local_host(self):
+            # Refuse foreign Host headers on the new routes (DNS rebinding).
+            return self.headers.get("Host") in {f"127.0.0.1:{args.port}",f"localhost:{args.port}"}
         def do_POST(self):
-            url=urlsplit(self.path)
+            if runner is not None and not self.local_host():
+                self.send_error(403);return
+            try:
+                url=urlsplit(self.path)
+            except ValueError:
+                self.send_error(400);return
             # Custom header: a cross-site form cannot set it, so it cannot restart the session.
             if runner is None or url.path!="/unified/select" or self.headers.get("X-PRISM")!="1":
                 self.send_error(404);return
@@ -153,6 +162,8 @@ def main():
             self.send_response(204);self.end_headers()
         def do_GET(self):
             nonlocal exhausted,last,offset
+            if self.path.startswith("/unified") and runner is not None and not self.local_host():
+                self.send_error(403);return
             if self.path=="/unified" and runner is not None:
                 body=UNIFIED_HTML.encode();typ="text/html; charset=utf-8"
             elif self.path=="/unified/state" and runner is not None:
@@ -225,7 +236,9 @@ def main():
         def log_message(self,*args):
             pass
     with HTTPServer(("127.0.0.1",args.port),Handler) as server:
-        print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}{'/unified' if runner else ''}",flush=True)
+        print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}",flush=True)
+        if runner is not None:
+            print(f"PRISM unified view (synthetic session): http://127.0.0.1:{args.port}/unified",flush=True)
         server.serve_forever()
 
 

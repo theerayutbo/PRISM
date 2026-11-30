@@ -45,6 +45,7 @@ class Constraints:
     pulse_source_ohm: float = 0.5
     td_holdoff_s: float = 8e-6
     rx_headroom: float = 0.9
+    tone_switch_s: float = 1e-3          # idle time per stepped-sine tone
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,25 @@ def _integral(pulse):
     return float(np.sum((q[1:]+q[:-1])/2*np.diff(pulse.t_s)))
 
 
+def _library_volts(scene, rows):
+    """Largest |response| over library entries and poses, per row of an unwhitened kernel."""
+    a = scene.probe.design(scene.position_m, scene.poses)
+    out = np.zeros(len(rows))
+    for e in scene.library:
+        out = np.maximum(out, np.max(np.abs(rows@e.theta@a.T), axis=1))
+    return out
+
+
+def _recovery_time(peak_v, limit_v, bandwidth_hz):
+    """Time for a two-pole receiver to fall from an overload step to `limit_v`."""
+    if peak_v <= limit_v:
+        return 0.0
+    x = 0.0
+    for _ in range(60):                     # (1+x) exp(-x) = limit/peak
+        x = np.log(peak_v/limit_v*(1+x))
+    return float(x/(2*np.pi*bandwidth_hz))
+
+
 def _drive_current(scene, wave, fs):
     i, v = periodic_response(wave, fs, scene.pair)
     rx = np.max(np.abs(np.diff(i)))*fs*scene.mutual_h*scene.rx_gain
@@ -183,8 +203,8 @@ def _drive_current(scene, wave, fs):
 
 
 @lru_cache(maxsize=512)
-def _multisine_bins(targets, fs, samples):
-    return select_bins(np.array(targets), sample_rate_hz=fs, samples=samples, avoid_collisions=False)[0]
+def _multisine_bins(targets, fs, samples, min_hz):
+    return select_bins(np.array(targets), sample_rate_hz=fs, samples=samples, avoid_collisions=False, min_hz=min_hz)[0]
 
 
 def predict(scene, cand):
@@ -231,8 +251,18 @@ def predict(scene, cand):
         energy = 2*(repeats+1)*(_integral(pulse)*r
                                 + .5*scene.pair.tx.inductance_h*pulse.peak_a**2)
         rms = np.sqrt(2*_integral(pulse)/period)
-        return _finish(scene, cand, "td", t, rows, time, energy, pulse.peak_a/rms, drive, pulse.peak_a, 0.0, v,
-                       sv, {"reference_a": pulse.peak_a, "turn_off_s": off, "edges_s": e}, crest_limit=False)
+        # The object's own decay must fit the converter at the first gate.
+        unit = np.hstack([np.zeros((len(t), 1)), k])
+        target = _library_volts(scene, unit)[0]*scene.rx_gain
+        if target > c.rx_headroom*scene.adc_full_scale_v:
+            v.append("receiver_headroom")
+        # The turn-off EMF may overload the receiver; it must recover before the first gate.
+        emf = scene.mutual_h*pulse.peak_a/off*scene.rx_gain
+        recovery = _recovery_time(emf, c.rx_headroom*scene.adc_full_scale_v, scene.rx_bandwidth_hz)
+        if recovery > c.td_holdoff_s:
+            v.append("receiver_recovery")
+        return _finish(scene, cand, "td", t, rows, time, energy, pulse.peak_a/rms, drive, pulse.peak_a, emf, v,
+                       sv, {"reference_a": pulse.peak_a, "turn_off_s": off, "edges_s": e, "recovery_s": recovery}, crest_limit=False)
     fs, n = c.sample_rate_hz, c.samples
     amp = float(p.get("amplitude_v", c.max_drive_v))
     if amp > c.max_drive_v*(1+1e-9):
@@ -268,13 +298,16 @@ def predict(scene, cand):
         f = np.asarray(fr)[order]
         rows, sz = _fd_prediction(scene, cand, f, np.asarray(cur)[order], np.asarray(t_int)[order],
                                   np.asarray(n_tot)[order], np.asarray(fss)[order], None)
-        time = float(np.sum(t_int)/repeats*(repeats+1))
+        time = float(np.sum(t_int)/repeats*(repeats+1)+c.tone_switch_s*len(f_req))
+        j = len(f)
+        volts = _library_volts(scene, (rows[:j]+1j*rows[j:])*sz[:, None])*np.asarray(cur)[order]
+        rxp = [x+float(scene.rx_gain*q) for x, q in zip(np.asarray(rxp)[order], volts)]
         return _finish(scene, cand, "fd", f, rows, time, energy, np.sqrt(2), amp, max(pk), max(rxp), v, sz, {})
     if cand.kind == "multisine":
         try:
-            bins = _multisine_bins(tuple(float(q) for q in f_req), fs, n)
+            bins = _multisine_bins(tuple(float(q) for q in f_req), fs, n, c.f_min_hz)
         except ValueError:
-            return _empty(scene, cand, ["tones_not_distinct"])
+            return _empty(scene, cand, v+["tones_not_distinct"])
         rel = (bins/bins[0])**float(p.get("tilt", 0.0))
         x = synthesize(bins, rel, schroeder_phases(rel), n)
         wave = x*amp/np.max(np.abs(x))
@@ -299,14 +332,20 @@ def predict(scene, cand):
     else:
         f = np.geomspace(d.f_start_hz*1.1, d.f_stop_hz*.9, int(p.get("analysis_points", 12)))
         fb = np.arange(len(spec))*fs/n
-        # Equivalent current of the local quadratic fit (variance inflation 9/4).
-        cur = np.array([np.sqrt(np.sum(spec[np.abs(np.log10(np.maximum(fb, 1e-9)/q)) <= .06]**2)/2.25) for q in f])
+        # Equivalent current of the local quadratic fit (variance inflation 9/4). Windows
+        # must not overlap, or the same bins would be counted as new information.
+        half = min(.06, .5*np.log10(f[1]/f[0])) if len(f) > 1 else .06
+        cur = np.array([np.sqrt(np.sum(spec[np.abs(np.log10(np.maximum(fb, 1e-9)/q)) < half]**2)/2.25) for q in f])
         ok = cur > 1e-3*max(cur.max(), 1e-300)
         f, cur = f[ok], cur[ok]
         detail = {}
     if not len(f) or np.any(cur <= 0):
         return _empty(scene, cand, ["no_current"])
     rows, sz = _fd_prediction(scene, cand, f, cur, tt, nt, fs, None)
+    # Worst case: all object lines add in phase on top of the direct coupling.
+    j = len(f)
+    volts = _library_volts(scene, (rows[:j]+1j*rows[j:])*sz[:, None])*cur
+    rxp += float(scene.rx_gain*(volts.sum() if cand.kind == "multisine" else volts.max()))
     energy = float(np.mean(i**2)*r*n/fs*(repeats+1))
     return _finish(scene, cand, "fd", f, rows, n/fs*(repeats+1), energy, crest, amp,
                    float(np.max(np.abs(i))), float(rxp), v, sz, detail)
@@ -329,10 +368,18 @@ def _finish(scene, cand, domain, ax, rows, time, energy, crest, pv, pa, rxp, v, 
         v.append("crest")
     if pa > c.max_current_a and "current" not in v:
         v.append("current")
-    if rxp > c.rx_headroom*scene.adc_full_scale_v:
+    if domain == "fd" and rxp > c.rx_headroom*scene.adc_full_scale_v:
         v.append("receiver_headroom")
     return Prediction(cand, domain, np.asarray(ax), rows, float(time), float(energy), float(crest), float(pv),
                       float(pa), float(rxp), tuple(v), np.asarray(sigma), detail)
+
+
+def _whitened(scene, candidate, rows, poses, theta, log_size):
+    from dataclasses import replace
+    if log_size:
+        rows = predict(replace(scene, zeta=scene.zeta*np.exp(-2*log_size)), candidate).rows
+    a = scene.probe.design(scene.position_m, poses)
+    return (rows@(np.asarray(theta)*np.exp(3*log_size))@a.T).ravel()
 
 
 def responses(scene, pred, theta, *, log_size=0.0):
@@ -340,27 +387,26 @@ def responses(scene, pred, theta, *, log_size=0.0):
 
     Exact eddy-current size scaling: amplitude exp(3s), rates exp(-2s).
     """
-    from dataclasses import replace
-    scaled = replace(scene, zeta=scene.zeta*np.exp(-2*log_size))
-    rows = predict(scaled, pred.candidate).rows if log_size else pred.rows
-    th = np.asarray(theta)*np.exp(3*log_size)
-    a = scene.probe.design(scene.position_m, scene.poses)
-    return (rows@th@a.T).ravel()
+    return _whitened(scene, pred.candidate, pred.rows, scene.poses, theta, log_size)
 
 
-def discriminability(scene, pred, *, step=1e-3):
-    """Smallest and mean pairwise distance between materials, in noise sigmas.
+def discriminability_of(scene, segments, *, step=1e-3):
+    """Pairwise material distance for data actually taken: [(Prediction, poses), ...].
 
-    The unknown object size is projected out, because size and conductivity trade
-    against each other. Orientation is taken as known, so this is optimistic.
+    Smallest and mean distance in noise sigmas. The unknown object size is projected
+    out, because size and conductivity trade against each other. Orientation is taken
+    as known, so this is optimistic.
     """
-    if pred.rows.shape[0] == 0:
+    segments = [(p, np.asarray(q, float)) for p, q in segments if p.rows.shape[0] and len(q)]
+    if not segments:
         return {"min_distance": 0.0, "mean_distance": 0.0, "pairs": 0}
+
+    def all_data(theta, log_size):
+        return np.concatenate([_whitened(scene, p.candidate, p.rows, q, theta, log_size) for p, q in segments])
     data = []
     for e in scene.library:
-        y = responses(scene, pred, e.theta)
-        n = (responses(scene, pred, e.theta, log_size=step)-responses(scene, pred, e.theta, log_size=-step))/(2*step)
-        data.append((e.material, y, n))
+        n = (all_data(e.theta, step)-all_data(e.theta, -step))/(2*step)
+        data.append((e.material, all_data(e.theta, 0.0), n))
     d = []
     for i in range(len(data)):
         for j in range(i+1, len(data)):
@@ -372,6 +418,11 @@ def discriminability(scene, pred, *, step=1e-3):
     if not d:
         raise ValueError("library needs at least two materials")
     return {"min_distance": float(min(d)), "mean_distance": float(np.mean(d)), "pairs": len(d)}
+
+
+def discriminability(scene, pred, *, step=1e-3):
+    """`discriminability_of` with one waveform at every scene pose."""
+    return discriminability_of(scene, [(pred, scene.poses)], step=step)
 
 
 def information(scene, pred, prior, *, information=None, poses=None):

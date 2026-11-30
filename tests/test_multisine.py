@@ -214,6 +214,11 @@ def test_multisine_agrees_with_stepped_sine_reference():
     assert stepped_sine.duration_s([stepped_sine.Tone(int(q), NS, FS, 1.) for q in d.bins], 16) > 9*16*d.period_s
 
 
+def test_unrealisable_tone_is_refused():
+    with pytest.raises(ValueError):
+        stepped_sine.plan([.01])
+
+
 def test_stepped_sine_plan_is_coherent():
     tones = stepped_sine.plan([100., 1234., 1e5])
     for t, f in zip(tones, [100., 1234., 1e5]):

@@ -11,7 +11,7 @@ from prism import hardware_session, unified_integration as ui
 from prism.mock_waveform_server import MockInstrument
 from prism.reference_library import build, validate
 from prism.fem_reference import upstream_validation_sweeps
-from prism.simulate import scan_poses
+from prism.simulate import RawRecord, scan_poses
 from prism.spatial_adapter import PoseUncertainty, associate_window, coverage, probe_from_offsets
 from prism.stepped_sine import Tone
 from prism.chirp import ChirpDesign
@@ -192,10 +192,38 @@ def rewrite(path, out, **meta):
 @pytest.mark.parametrize("meta", [
     {"schema": "other"}, {"mode": "live"}, {"waveform_sha256": "0"*64}, {"periods": 5}, {"units": {"rx": "counts", "current": "A"}},
     {"current_sense": {"measured": False, "calibration_id": "x"}}, {"current_sense": {"measured": True, "calibration_id": ""}},
-    {"window_ns": [2, 1]}, {"timestamp_source": "adc"}, {"rx_gain": 0}, {"clock_id": ""}, {"sample_rate_hz": 1.0}])
+    {"window_ns": [2, 1]}, {"timestamp_source": "adc"}, {"rx_gain": 0}, {"clock_id": ""}, {"sample_rate_hz": 1.0},
+    {"window_ns": [0, 1]}, {"window_ns": [-5, 10**8]}, {"window_ns": [0, 10**18]}, {"periods": True}, {"periods": 4.0},
+    {"adc_full_scale_v": "one"}, {"adc_full_scale_v": -1}, {"adc_full_scale_v": 1e-3}, {"adc_bits": 14.0},
+    {"specimen_present": "yes"}, {"rx_gain": True}, {"mode": "recorded_live"},
+    {"mode": "recorded_live", "timestamp_source": "hardware_trigger_timestamp"},
+    {"trigger": "AWG_PE"}, {"current_sense": {"measured": True, "calibration_id": "bench-7"}}])
 def test_tampered_records_are_rejected(recorded, tmp_path, meta):
     with pytest.raises(ValueError):
         wc.load_record(rewrite(recorded, tmp_path/"bad.npz", **meta))
+
+
+@pytest.mark.parametrize("make", [
+    lambda rx, cur: (rx.astype(np.int16), cur), lambda rx, cur: (rx+0j, cur), lambda rx, cur: (rx*1e6, cur),
+    lambda rx, cur: (rx, cur*0), lambda rx, cur: (rx[:0], cur), lambda rx, cur: (rx, np.random.default_rng(0).normal(size=cur.shape))])
+def test_bad_arrays_are_rejected(recorded, tmp_path, make):
+    with np.load(recorded) as d:
+        rx, cur = make(d["rx_v"], d["current_a"])
+        np.savez(tmp_path/"z.npz", rx_v=rx, current_a=cur, metadata=d["metadata"])
+    with pytest.raises(ValueError):
+        wc.load_record(tmp_path/"z.npz")
+
+
+def test_current_of_another_waveform_is_rejected(tmp_path):
+    inst, _ = client(tmp_path)
+    a = inst.capture(wc.waveform_specs(MS)[0], 4, "c"*32)["path"]
+    b = inst.capture(wc.waveform_specs(CH)[0], 4, "d"*32)["path"]
+    with np.load(a) as x, np.load(b) as y:
+        np.savez(tmp_path/"swap.npz", rx_v=x["rx_v"], current_a=y["current_a"], metadata=x["metadata"])
+        np.savez(tmp_path/"swap2.npz", rx_v=y["rx_v"], current_a=x["current_a"], metadata=y["metadata"])
+    for n in ("swap.npz", "swap2.npz"):
+        with pytest.raises(ValueError, match="does not belong"):
+            wc.load_record(tmp_path/n)
 
 
 def test_extra_arrays_and_pickles_are_rejected(recorded, tmp_path):
@@ -207,20 +235,66 @@ def test_extra_arrays_and_pickles_are_rejected(recorded, tmp_path):
             wc.load_record(tmp_path/n)
 
 
-def test_replay_needs_evidence_for_recorded_live_data(recorded, tmp_path):
+LIVE = {"mode": "recorded_live", "timestamp_source": "host_command_and_poll_not_hardware_timestamp", "trigger": "AWG_PE",
+        "current_sense": {"measured": True, "calibration_id": "bench-7"}}
+
+
+def test_replay_needs_matching_evidence_for_recorded_live_data(recorded, tmp_path):
+    """Structure test on a hand-labelled file; it is not live data."""
     out = tmp_path/"live"
     out.mkdir()
-    rewrite(recorded, out/"a.npz", mode="recorded_live", timestamp_source="host_bracket")
-    with pytest.raises(ValueError, match="independent"):
-        wc.ReplaySource(out).load()
-    ev = {k: "id" for k in ("bench_validation_id", "timing_validation_id", "current_calibration_id")}
+    rewrite(recorded, out/"a.npz", **LIVE)
+    ev = {"bench_validation_id": "b", "timing_validation_id": "t", "current_calibration_id": "bench-7"}
+    for bad in ({}, dict(ev, bench_validation_id=" "), dict(ev, current_calibration_id="other")):
+        with pytest.raises(ValueError):
+            wc.ReplaySource(out, evidence=bad).load()
     r = wc.ReplaySource(out, evidence=ev).load()
     assert len(r) == 1 and not r[0].record.meta["synthetic"]
-    rewrite(recorded, out/"b.npz", mode="recorded_live", timestamp_source="host_bracket")
+    # Same data under a new capture ID, a mixed directory, and overlapping windows.
+    rewrite(recorded, out/"b.npz", **LIVE, capture_id="new", request_id="f"*32)
     with pytest.raises(ValueError, match="duplicate"):
+        wc.ReplaySource(out, evidence=ev).load()
+    (out/"b.npz").unlink()
+    inst, _ = client(tmp_path/"mock", rng=np.random.default_rng(1))
+    other = inst.capture(wc.waveform_specs(MS)[0], 4, "e"*32)["path"]
+    rewrite(other, out/"c.npz")
+    with pytest.raises(ValueError, match="mixed"):
+        wc.ReplaySource(out, evidence=ev).load()
+    (out/"c.npz").unlink()
+    with np.load(recorded) as d:
+        w = json.loads(str(d["metadata"].item()))["window_ns"]
+    rewrite(other, out/"d.npz", **LIVE, window_ns=[w[0]+1, w[1]+1])
+    with pytest.raises(ValueError, match="overlap|clock"):
         wc.ReplaySource(out, evidence=ev).load()
     with pytest.raises(ValueError):
         wc.ReplaySource(tmp_path/"a-missing")
+
+
+def test_mock_client_refuses_a_live_record(tmp_path):
+    inst, c = client(tmp_path)
+    real = inst.capture
+
+    def fake(waveform, periods, request_id):
+        r = real(waveform, periods, request_id)
+        rewrite(r["path"], r["path"], **LIVE)
+        return r
+    inst.capture = fake
+
+    async def go():
+        await c.check()
+        await c.capture(MS, periods=4)
+    with pytest.raises(RuntimeError, match="non-mock"):
+        asyncio.run(go())
+
+
+@pytest.mark.parametrize("key", ["stop_latched", "busy", "output_enabled"])
+def test_missing_status_fields_are_refused(tmp_path, key):
+    inst, c = client(tmp_path)
+    st = inst.status()
+    st.pop(key)
+    inst.status = lambda: st
+    with pytest.raises(RuntimeError):
+        asyncio.run(c.check())
 
 
 # ------------------------------------------------------------ spatial
@@ -292,13 +366,30 @@ def test_acceptance_check_rejects_bad_reports():
             ui.check({**good, **change})
 
 
-def test_air_matching_has_hard_limits():
+def air_entry(x, end):
     p = np.eye(4)
-    q = np.eye(4)
-    q[0, 3] = .05
-    with pytest.raises(ValueError):
-        ui.match_air(p, [(q, None)], max_distance_m=.01, max_angle_deg=5)
-    assert ui.match_air(p, [(q, "far"), (p, "near")], max_distance_m=.1, max_angle_deg=5)[1] == "near"
+    p[0, 3] = x
+    rec = SimpleNamespace(metadata={"window_ns": [end-10, end]},
+                          record=RawRecord(np.zeros(1), np.zeros((1, 1, 1)), np.zeros((1, 1)), 1., 1., np.eye(4)))
+    return p, rec
+
+
+def test_air_matching_has_hard_limits_and_keeps_the_air_pose():
+    p = np.eye(4)
+    kw = {"tolerance": (.01, 5.0), "max_age_ns": 1000}
+    for entry in (air_entry(.05, 100), air_entry(.001, 300), air_entry(.001, -2000)):     # far, later, stale
+        with pytest.raises(ValueError):
+            ui.match_air(p, [200, 260], [entry], **kw)
+    d, rec = ui.match_air(p, [200, 260], [air_entry(.05, 100), air_entry(.004, 150)], **kw)
+    assert np.isclose(d, .004) and np.isclose(rec.pose[0, 3], .004)
+
+
+def test_children_do_not_inherit_operator_settings(monkeypatch):
+    monkeypatch.setenv("RP_MODE", "live")
+    monkeypatch.setenv("RP_ALLOW_TX", "true")
+    monkeypatch.setenv("SECRET_TOKEN", "x")
+    env = ui.child_env(A="b")
+    assert env["RP_MODE"] == "mock" and env["RP_ALLOW_TX"] == "false" and "SECRET_TOKEN" not in env and env["A"] == "b"
 
 
 # ------------------------------------------------------------ reference library

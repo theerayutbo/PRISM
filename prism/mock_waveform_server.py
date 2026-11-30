@@ -13,9 +13,8 @@ import uuid
 
 import numpy as np
 
-from .analytic import synthetic_object
 from .simulate import Bench, Front, bipolar_pulse_current
-from .unified_benchmark import FORWARD, PAIR, POSITION
+from .unified_benchmark import FORWARD, PAIR, POSITION, objects
 from .waveform_contracts import (SCHEMA, WAVEFORM_TYPES, check_spec, commanded_pulse_current, samples_of, save_record,
                                  waveform_hash)
 
@@ -24,8 +23,7 @@ MAX_VPK = {"sine": 1.0, "multisine": 1.0, "chirp": 1.0, "bipolar_pulse": 5.0}
 
 def mock_object():
     """Synthetic specimen used by the mock instrument and by the integration check."""
-    rotation = np.linalg.qr(np.random.default_rng(4).normal(size=(3, 3)))[0]
-    return synthetic_object(scale_m=.008, conductivity_s_m=2e7, rotation=rotation).fd
+    return objects()["synthetic_anisotropic"]
 
 
 class MockInstrument:
@@ -122,7 +120,7 @@ class MockInstrument:
                     "periods": periods, "units": {"rx": "V", "current": "A"}, "rx_gain": gain,
                     "current_sense": {"measured": True, "calibration_id": "mock-ideal-sense"},
                     "trigger": "synthetic_generator_start", "timestamp_source": "synthetic_host_window_not_adc",
-                    "window_ns": [start, end], "adc_full_scale_v": 1.0, "specimen_present": self.specimen,
+                    "window_ns": [start, end], "adc_full_scale_v": 1.0, "adc_bits": 14, "specimen_present": self.specimen,
                     "hardware_validated": False}
             self.root.mkdir(parents=True, exist_ok=True)
             path = self.root/(cid+".npz")

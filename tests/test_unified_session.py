@@ -63,6 +63,50 @@ def test_stability_needs_new_data_not_repeated_calls():
     assert not out["criteria"]["stability"]["pass"]
 
 
+def test_replayed_or_repeated_data_cannot_turn_green():
+    a, y, s = data(30)
+    idx = np.r_[0:7, 0:5]
+    out = feed(SufficiencyGate(), a[idx], y[:, idx], s[:, idx])
+    assert not out["sufficient"] and out["criteria"]["poses"]["value"] == 7
+    assert out["criteria"]["signal"]["value"] == ["repeated_observation"]
+    # Same poses measured again with fresh noise: distinct data, but not new poses.
+    rng = np.random.default_rng(9)
+    fresh = y[:, idx]+s[:, idx]*rng.normal(size=(3, 12))
+    out = feed(SufficiencyGate(), a[idx], fresh, s[:, idx])
+    assert out["criteria"]["poses"]["value"] == 7 and not out["sufficient"]
+
+
+def test_green_is_withdrawn_when_data_change_or_a_criterion_fails():
+    a, y, s = data(30)
+    _, other, _ = data(30, seed=5)
+    g = SufficiencyGate()
+    assert feed(g, a, y, s)["sufficient"]
+    assert not g.evaluate(other, s, a, 1)["sufficient"]                    # same pose count, other object
+    g = SufficiencyGate()
+    assert feed(g, a, y, s)["sufficient"]
+    assert not g.evaluate(y[:, :20], s[:, :20], a[:20], 1)["sufficient"]   # fewer poses
+    g = SufficiencyGate()
+    assert feed(g, a, y, s, start=7)["sufficient"]
+    bad = y.copy()
+    bad[:, 3::4] += 50*s[:, 3::4]
+    assert not g.evaluate(bad, s, a, 1)["sufficient"]
+    assert not g.evaluate(y, s, a, 1)["sufficient"]                        # streak restarts
+
+
+def test_every_axis_point_has_to_pass():
+    a, y, s = data(30, axis=10)
+    y[6:] *= 1e-4
+    out = feed(SufficiencyGate(), a, y, s)
+    assert not out["sufficient"] and not out["criteria"]["uncertainty"]["pass"]
+
+
+def test_invalid_gate_input_raises():
+    a, y, s = data(12)
+    for yy, ss, aa in ((y[:0], s[:0], a), (y[:1], s[:1], a), (y*np.nan, s, a), (y, s*0, a), (y[:, :5], s[:, :5], a)):
+        with pytest.raises(ValueError):
+            SufficiencyGate().evaluate(yy, ss, aa, 1)
+
+
 def test_rank_loss_resets_stability():
     a, y, s = data(30)
     g = SufficiencyGate()
@@ -148,17 +192,48 @@ def test_runner_restarts_on_selection_and_writes_state(tmp_path):
         r.close()
 
 
-def test_runner_reports_errors_instead_of_hanging(monkeypatch):
+@pytest.mark.parametrize("broken", ["step", "snapshot", "recommend"])
+def test_runner_reports_errors_instead_of_hanging(monkeypatch, broken):
     r = SessionRunner(waveform="chirp", interval_s=.01, max_poses=3)
-    monkeypatch.setattr(r._session, "step", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(r._session, broken, lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     r.start()
     try:
         deadline = time.time()+20
         while r.state()["decision"]["action"] != "STOP_ERROR" and time.time() < deadline:
             time.sleep(.05)
-        assert r.state()["decision"] == {"action": "STOP_ERROR", "reason": "RuntimeError"} and r.state()["terminal"]
+        st = r.state()
+        assert st["decision"] == {"action": "STOP_ERROR", "reason": "RuntimeError"} and st["terminal"]
+        # The state stays complete, so the page can draw it, but carries no verdict.
+        assert st["sufficiency"] is None and {"points", "panels", "poses", "selections"} <= set(st)
+        assert r._thread.is_alive()
+        r.select("multisine")
+        assert r.state()["decision"]["action"] == "MEASURE"
     finally:
         r.close()
+
+
+def test_failed_reconstruction_is_not_sufficient(monkeypatch):
+    import prism.unified_session as us
+
+    def fail(*a, **k):
+        raise ValueError("no tensor")
+    monkeypatch.setattr(us, "process", fail)
+    s = UnifiedSession(waveform="chirp")
+    while s.step():
+        pass
+    assert s.decision["action"] != "STOP_SUFFICIENT"
+
+
+@pytest.mark.parametrize("waveform", ["sine", "chirp", "pulse", "multisine"])
+def test_clock_error_is_seen_by_every_method(waveform, monkeypatch):
+    import prism.unified_session as us
+    real = us.make_bench
+    monkeypatch.setattr(us, "make_bench", lambda m, **k: real(m, clock_ppm=300., **k))
+    s = UnifiedSession(waveform=waveform, max_poses=3)
+    while s.step():
+        pass
+    assert s.decision["action"] in {"REVIEW", "STOP_ERROR"}
+    assert "clock_drift" in s.snapshot()["sufficiency"]["criteria"]["signal"]["value"]
 
 
 # ------------------------------------------------------------ dashboard
@@ -203,6 +278,17 @@ def test_existing_and_new_views_are_both_served(server):
     assert old["mode"] == "mock" and "frequency_pass_count" in old
     new = json.loads(get(server+"/unified/state").read())
     assert new["schema_version"] == "2.0" and new["selections"] == list(SELECTIONS)
+
+
+def test_foreign_host_header_is_refused(server):
+    for path, method in (("/unified/state", "GET"), ("/unified", "GET"), ("/unified/select?waveform=chirp", "POST")):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            get(server+path, method=method, headers={"Host": "evil.example", "X-PRISM": "1"})
+        assert e.value.code == 403
+
+
+def test_page_withdraws_green_when_the_server_is_lost():
+    assert "el('lamp').className='lamp bad'" in HTML and "last=''" in HTML
 
 
 def test_waveform_selection_needs_header_and_valid_value(server):

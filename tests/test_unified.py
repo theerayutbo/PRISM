@@ -3,6 +3,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from prism import stepped_sine
 from prism.analytic import sphere_relaxations, sphere_spectrum
@@ -11,8 +12,9 @@ from prism.fem_reference import FEMSweep, interpolator, scale_sweep, upstream_va
 from prism.multisine import design, frequency_targets
 from prism.pulse import rect_factor
 from prism.simulate import Bench, Front, isotropic, scan_poses
-from prism.unified import (Excitation, MPTResult, acquisition_time, compare, dumps, from_fem, from_truth,
-                           ideal_calibration, match_references, process, simulate_scan, to_fd, to_td)
+from prism.unified import (Excitation, MPTResult, acquisition_time, compare, dumps, from_fem, from_reference, from_truth,
+                           imaginary_from_decay,
+                           ideal_calibration, match_references, process, rotate_result, simulate_scan, to_fd, to_td)
 from .fd_case import PAIR, bench
 from .fem_data import ROOT, requires_fem
 from .td_case import FORWARD, FS, INVERSE, N, POS, pulse, truth
@@ -46,7 +48,7 @@ def run(method, obj=None, **kw):
         cal = ideal_calibration(b, f)
     scan = simulate_scan(b, ex, obj, POS, POSES, periods=10 if method != "TD-MPT" else 32, seed=3)
     kw.setdefault("position_m", POS)
-    return process(scan, ex, INVERSE, calibration=cal, dc_limit=0, saturation_v=.99, **kw)
+    return process(scan, ex, INVERSE, calibration=cal, saturation_v=.99, **{"dc_limit": 0, **kw})
 
 
 @pytest.fixture(scope="module")
@@ -183,7 +185,7 @@ def test_bank_matching_ranks_truth_first_and_gives_no_probability(results):
     bank = []
     for name, s, a in (("match", 2e7, .008), ("other", 5e6, .008), ("small", 2e7, .004)):
         m = sphere_spectrum(w, a, s)[:, None, None]*np.eye(3)
-        bank.append(from_fem(FEMSweep(w, m, np.zeros((3, 3)), name)))
+        bank.append(from_reference(w, m, case_id=name, source="closed form", dc_limit=0))
     sphere = run("MS-MPT", obj=isotropic(lambda q: sphere_spectrum(q, .008, 2e7)))
     rows = match_references(sphere, bank)
     assert rows[0]["case"] == "match" and rows[0]["distance"] < .05 and rows[1]["distance"] > .3
@@ -192,11 +194,177 @@ def test_bank_matching_ranks_truth_first_and_gives_no_probability(results):
     assert scaled[0]["case"] == "match" and np.isclose(scaled[0]["scale"], 1, atol=.05)
 
 
+# ------------------------------------------------------------ review regressions
+
+def test_slow_object_absolute_td_spectrum_is_refused_but_imaginary_part_is_right():
+    slow = isotropic(lambda w: sphere_spectrum(w, .014, 5.8e7))
+    r = run("TD-MPT", obj=slow)
+    assert r.quality["decay_complete"] is False and not r.quality["step_response_identifiable"]
+    f = np.geomspace(3e3, 1.4e4, 6)
+    with pytest.raises(ValueError, match="not complete"):
+        to_fd(r, f)
+    im, ok = imaginary_from_decay(r, f)
+    ref = sphere_spectrum(2*np.pi*f, .014, 5.8e7)
+    assert ok.all() and np.max(abs(im[:, 0, 0]-ref.imag)/abs(ref)) < .05
+
+
+def test_slow_object_fd_to_td_is_accurate_with_a_dc_limit():
+    slow = isotropic(lambda w: sphere_spectrum(w, .02, 5.8e7))
+    r = run("MS-MPT", obj=slow)
+    z, c, _ = sphere_relaxations(.02, 5.8e7, 1., 1500)
+    t = np.geomspace(1e-5, 7e-5, 8)
+    got, ok = to_td(r, t)
+    want = (c*z*np.exp(-t[:, None]*z)).sum(1)
+    assert ok.all() and np.max(abs(got[:, 0, 0]/want-1)) < .06 and r.quality["relaxation"]["ok"]
+
+
+def test_model_that_does_not_fit_cannot_be_used_for_conversion(results):
+    r = results["MS-MPT"]
+    bad = replace(r, quality=dict(r.quality, relaxation={"ok": False}))
+    with pytest.raises(ValueError, match="does not describe"):
+        to_td(bad, np.array([3e-5]))
+    with pytest.raises(ValueError, match="does not describe"):
+        to_fd(bad, np.array([5e3, 6e3]))
+
+
+def test_synthetic_label_fails_closed():
+    from dataclasses import replace as rep
+    ex = excitations()["MS-MPT"]
+    b = bench()
+    scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=5)
+    cal = ideal_calibration(b, ex.design.frequency_hz)
+    kw = dict(position_m=POS, calibration=cal, dc_limit=0, bootstrap=2)
+    unlabelled = [rep(c, sample=rep(c.sample, meta={}), air=rep(c.air, meta={})) for c in scan]
+    assert process(unlabelled, ex, INVERSE, **kw).provenance["synthetic"] is True
+    live = [rep(c, sample=rep(c.sample, meta=dict(c.sample.meta, synthetic=False))) for c in scan]
+    with pytest.raises(ValueError, match="mixed"):
+        process(live, ex, INVERSE, **kw)
+    with pytest.raises(ValueError, match="air record"):
+        process([rep(c, air=None) for c in scan], ex, INVERSE, **kw)
+
+
+def test_fem_label_needs_hashes_and_references_stay_synthetic(results):
+    w = np.geomspace(1e3, 1e6, 30)
+    m = OBJ.fd(w)
+    with pytest.raises(ValueError, match="hashes"):
+        from_fem(FEMSweep(w, m, None, "x"))
+    r = from_reference(w, m, case_id="x", source="closed form")
+    assert r.method == "REF-MPT" and r.provenance["synthetic"] is True
+    with pytest.raises(ValueError):
+        replace(r, method="FEM-MPT")
+    with pytest.raises(ValueError):
+        replace(r, provenance={"synthetic": False})
+
+
+@pytest.mark.parametrize("change", [
+    {"component_order": ["xx", "yy", "zz", "yz", "xz", "xy"]}, {"provenance": {"poses": 3}}, {"quality": None},
+    {"method": "FEM-MPT"}, {"domain": "zz"}, {"principal_values": {"real": [[0, 0, 0]], "imag": [[0, 0, 0]]}},
+    {"dc_limit": [[1, 2], [3, 4]]}])
+def test_tampered_json_is_rejected(results, change):
+    data = json.loads(dumps(results["MS-MPT"]))
+    with pytest.raises((ValueError, TypeError)):
+        MPTResult.from_json({**data, **change})
+
+
+@pytest.mark.parametrize("path,value", [("zeta_rad_s", "nan"), ("C_m3", "negative"), ("band_rad_s", [0, 1e30]),
+                                        ("C_m3", "huge"), ("C_m3", "short")])
+def test_tampered_relaxation_model_is_rejected(results, path, value):
+    data = json.loads(dumps(results["TD-MPT"]))
+    d = data["dsrf"]
+    c = np.array(d["C_m3"])
+    d[path] = {"nan": [float("nan")]*len(d["zeta_rad_s"]), "negative": (-c).tolist(), "huge": (1e6*c).tolist(),
+               "short": c[:-1].tolist()}.get(value, value) if isinstance(value, str) else value
+    with pytest.raises(ValueError):
+        MPTResult.from_json(data)
+
+
+def test_loaded_records_are_never_qualified_references_and_keep_uncertainty(results):
+    from prism.unified import converted_std
+    r = results["MS-MPT"]
+    data = json.loads(dumps(r))
+    data["quality"]["mesh_converged"] = data["quality"]["model_domain_valid"] = True
+    back = MPTResult.from_json(data)
+    assert back.quality["mesh_converged"] is False and back.provenance["loaded_from_file"]
+    t = np.geomspace(1e-5, 6e-5, 5)
+    assert np.allclose(converted_std(back, t, domain="td"), converted_std(r, t, domain="td"))
+
+
+def test_reference_matching_does_not_extrapolate(results):
+    w = np.geomspace(1e3, 2e6, 60)
+    bank = [from_reference(w, OBJ.fd(w), case_id="x", source="truth", dc_limit=0)]
+    rows = match_references(results["MS-MPT"], bank, frequency_hz=np.geomspace(1e6, 1e7, 5))
+    assert rows[0]["status"] == "OUTSIDE_SUPPORTED_BAND" and rows[0]["distance"] is None
+
+
+def test_td_rejects_settings_it_would_ignore():
+    with pytest.raises(ValueError, match="rx_pole_hz"):
+        ex = excitations()["TD-MPT"]
+        b = Bench(FORWARD, Front(noise_v_per_rthz=5e-9, rx_gain=20.), None, (3e-6,))
+        process(simulate_scan(b, ex, OBJ.fd, POS, POSES[:8], periods=4), ex, INVERSE, position_m=POS, calibration={1e3: .5})
+    with pytest.raises(ValueError, match="dc_limit"):
+        run("TD-MPT", dc_limit=2e-6)
+
+
+def test_air_after_needs_an_explicit_budget_and_drift_is_enforced():
+    from dataclasses import replace as rep
+    ex = excitations()["MS-MPT"]
+    b = bench()
+    scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=5)
+    cal = ideal_calibration(b, ex.design.frequency_hz)
+    drifted = [rep(c, air_after=rep(c.air, rx_v=c.air.rx_v*1.05)) for c in scan]
+    kw = dict(position_m=POS, calibration=cal, dc_limit=0, bootstrap=2)
+    with pytest.raises(ValueError, match="max_air_drift"):
+        process(drifted, ex, INVERSE, **kw)
+    with pytest.raises(ValueError, match="drift"):
+        process(drifted, ex, INVERSE, max_air_drift=1e-6, **kw)
+
+
+def test_quantisation_is_part_of_the_stated_uncertainty():
+    """A quieter preamplifier must not make the reported result more confident and wrong."""
+    ex = excitations()["TD-MPT"]
+    out = []
+    for noise in (5e-9, 5e-10):
+        b = Bench(FORWARD, Front(noise_v_per_rthz=noise, rx_gain=20., current_noise_a=1e-6), None, (3e-6,))
+        scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=32, seed=1)
+        r = process(scan, ex, FORWARD, position_m=POS, dc_limit=0)
+        want = OBJ.td(r.axis)
+        out.append(np.sqrt(np.mean((np.linalg.norm(r.tensors-want, axis=(1, 2))
+                                    / np.linalg.norm(r.component_std*np.sqrt([1, 1, 1, 2, 2, 2]), axis=1))**2)))
+    assert out[1] < 2.0
+
+
+def test_one_unsolved_frequency_does_not_remove_position_uncertainty():
+    from prism.fd_inversion import SpectrumSet, invert_spectrum
+    from prism.unified import _fd_rows
+    from prism.fd_inversion import STRICT_POSE, apply_calibration, stack
+    ex = excitations()["MS-MPT"]
+    b = bench()
+    scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=5)
+    spec = apply_calibration(stack(_fd_rows(scan, ex, 1, .99, STRICT_POSE)[0]), ideal_calibration(b, ex.design.frequency_hz))
+    box = ((-.03, -.03, -.05), (.03, .03, .005))
+    full = invert_spectrum(spec, INVERSE, bounds=box)
+    sigma = spec.sigma_ohm.copy()
+    sigma[0, :-3] *= 1e9                      # leaves three usable poses at the first tone
+    part = invert_spectrum(SpectrumSet(spec.frequency_hz, spec.z_ohm, sigma, spec.poses), INVERSE, bounds=box)
+    assert not part["solved"][0] and part["solved"][1:].all()
+    assert np.median(part["component_std"][5]) > .5*np.median(full["component_std"][5])
+
+
+def test_rotated_result_keeps_provenance_and_physics():
+    w = np.geomspace(1e3, 1e6, 40)
+    r = from_reference(w, OBJ.fd(w), case_id="x", source="truth", dc_limit=0)
+    q = Rotation.from_rotvec([.3, .1, -.4]).as_matrix()
+    t = rotate_result(r, q, "bench")
+    assert t.frame_id == "bench" and "rotated to bench" in t.provenance["derived"]
+    assert np.allclose(t.model.fd(w), q@r.model.fd(w)@q.T)
+
+
 # ------------------------------------------------------------ FEM
 
 def test_fem_to_td_with_pulse_width_matches_exact_poles():
     w = np.geomspace(1e1, 1e7, 120)
-    r = from_fem(FEMSweep(w, sphere_spectrum(w, .005, 3e7)[:, None, None]*np.eye(3), np.zeros((3, 3)), "s"))
+    r = from_reference(w, sphere_spectrum(w, .005, 3e7)[:, None, None]*np.eye(3), case_id="s", source="closed form",
+                       dc_limit=0)
     t = np.geomspace(2e-6, 5e-4, 30)
     z, c, _ = sphere_relaxations(.005, 3e7, 1., 3000)
     for width in (None, 50e-6):

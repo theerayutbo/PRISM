@@ -9,15 +9,15 @@ Three layers, kept separate on purpose:
 No claim that layer 2 beats layer 1 is made here. `benchmark` measures it at matched
 numbers of evaluations and reports whatever it finds.
 """
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import time as _time
 
 import numpy as np
 from scipy.stats import norm
 
 from .multisine import design as multisine_design
-from .waveform_model import (Candidate, KINDS, Scene, discriminability, information, positive_weights,
-                             predict, prior_covariance)
+from .waveform_model import (Candidate, KINDS, Scene, discriminability, discriminability_of, information,
+                             positive_weights, predict, prior_covariance)
 
 DEFAULT_WEIGHTS = {"information": 1.0, "accuracy": 1.0, "discriminability": 1.0, "time": 0.5,
                    "energy": 0.25, "crest": 0.1}
@@ -357,7 +357,7 @@ class AdaptivePlanner:
             raise ValueError("at least one candidate waveform required")
         self.prior = prior_covariance(self.scene.library)
         self.info = np.linalg.inv(self.prior)
-        self.poses, self.log = [], []
+        self.poses, self.log, self.segments = [], [], []
         self.time_s = self.energy_j = 0.0
 
     def recommend(self, pose_pool):
@@ -382,6 +382,12 @@ class AdaptivePlanner:
         p = predict(self.scene, candidate) if predicted is None else predicted
         self.info = self.info+np.kron(p.spectral_information, self.scene.pose_information(np.asarray(pose)[None]))
         self.poses.append(np.asarray(pose))
+        for p0, poses in self.segments:
+            if p0.candidate is candidate:
+                poses.append(np.asarray(pose))
+                break
+        else:
+            self.segments.append((p, [np.asarray(pose)]))
         self.time_s += p.time_s
         self.energy_j += p.energy_j
         self.log.append({"kind": candidate.kind, "time_s": p.time_s})
@@ -398,11 +404,8 @@ class AdaptivePlanner:
             num += np.sum(frob*np.diag(h@cov@h.T))
             den += np.sum(frob*np.diag(h@self.prior@h.T))
         err = float(np.sqrt(num/den))
-        dist = 0.0
-        if self.poses:
-            local = replace(self.scene, poses=np.asarray(self.poses))
-            dist = max(discriminability(local, predict(local, c))["min_distance"]
-                       for c in self.shortlist if predict(local, c).feasible)
+        # Only waveforms that were really used count, each at its own poses.
+        dist = discriminability_of(self.scene, self.segments)["min_distance"] if self.segments else 0.0
         reasons = []
         if len(self.poses) < self.stop.min_poses:
             reasons.append("poses")

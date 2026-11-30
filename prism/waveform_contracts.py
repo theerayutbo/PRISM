@@ -38,7 +38,7 @@ MAX_FILE_BYTES = 64_000_000
 WAVEFORM_TYPES = ("sine", "multisine", "chirp", "bipolar_pulse")
 REQUIRED_METADATA = ("schema", "capture_id", "request_id", "clock_id", "mode", "waveform", "waveform_sha256",
                      "sample_rate_hz", "samples_per_period", "periods", "units", "rx_gain", "current_sense",
-                     "trigger", "timestamp_source", "window_ns", "adc_full_scale_v", "specimen_present")
+                     "trigger", "timestamp_source", "window_ns", "adc_full_scale_v", "adc_bits", "specimen_present")
 
 
 # ---------------------------------------------------------------- specifications
@@ -71,19 +71,84 @@ def waveform_specs(ex, *, amplitude_v=None):
              "samples": 2*int(d["half_samples"]), "sample_rate_hz": float(d["sample_rate_hz"])}]
 
 
+def _number(v, name, lo, hi):
+    """Real finite number (not bool, not str) within [lo, hi]."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(v) or not lo <= v <= hi:
+        raise ValueError(f"invalid {name}")
+    return float(v)
+
+
+def _integer(v, name, lo, hi):
+    if type(v) is not int or not lo <= v <= hi:
+        raise ValueError(f"invalid {name}")
+    return v
+
+
 def check_spec(spec):
-    """Structural validation shared by client and mock server. Raises on anything unclear."""
+    """Full validation shared by client and mock server. Raises on anything unclear."""
     if not isinstance(spec, dict) or spec.get("type") not in WAVEFORM_TYPES:
         raise ValueError("unsupported waveform type")
-    n, fs = spec.get("samples"), spec.get("sample_rate_hz")
-    if type(n) is not int or not 64 <= n <= 65536 or n % 2:
-        raise ValueError("samples must be an even integer, 64 to 65536")
-    if not isinstance(fs, (int, float)) or not np.isfinite(fs) or not 1e3 <= fs <= 125e6:
-        raise ValueError("invalid sample rate")
+    n = _integer(spec.get("samples"), "samples", 64, 65536)
+    if n % 2:
+        raise ValueError("samples must be even")
+    fs = _number(spec.get("sample_rate_hz"), "sample rate", 1e3, 125e6)
     ratio = 125e6/fs
     if not np.isclose(ratio, round(ratio), rtol=1e-9) or int(round(ratio)) & (int(round(ratio))-1):
         raise ValueError("sample rate must be 125 MHz over a power of two")
+    kind = spec["type"]
+    if kind == "sine":
+        _integer(spec.get("cycles"), "cycles", 1, n//2-1)
+        _number(spec.get("amplitude_v"), "amplitude", 1e-6, 10.0)
+    elif kind == "multisine":
+        bins, amp, phase = (spec.get(k) for k in ("bins", "amplitude_v", "phase_rad"))
+        if not all(isinstance(x, list) and x for x in (bins, amp, phase)) or not len(bins) == len(amp) == len(phase) <= 256:
+            raise ValueError("invalid multisine lists")
+        for b in bins:
+            _integer(b, "bin", 1, n//2-1)
+        if any(y <= x for x, y in zip(bins, bins[1:])):
+            raise ValueError("bins must increase")
+        for x in amp:
+            _number(x, "amplitude", 1e-9, 10.0)
+        for x in phase:
+            _number(x, "phase", -1e4, 1e4)
+    elif kind == "chirp":
+        for k, lo, hi in (("f_start_hz", 1.0, fs), ("f_stop_hz", 1.0, .4*fs), ("duration_s", 1e-6, n/fs*(1+1e-9)),
+                          ("amplitude_v", 1e-6, 10.0), ("taper", 0.0, 1.0)):
+            _number(spec.get(k), k, lo, hi)
+        if spec.get("kind") not in {"linear", "log"} or spec.get("window") not in {"tukey", "hann", "none"}:
+            raise ValueError("invalid chirp kind or window")
+    else:
+        _number(spec.get("width_s"), "width", 2/fs, n/fs/4)
+        _number(spec.get("amplitude_v"), "amplitude", 1e-6, 50.0)
     return spec
+
+
+def current_matches(spec, current):
+    """Whether the measured current can have come from this command.
+
+    Checks where the energy sits, not its size: line waveforms on their bins, a chirp
+    inside its band, a bipolar pulse antisymmetric and off for most of the period.
+    """
+    x = np.asarray(current, float).mean(0)
+    x = x-x.mean()
+    p = np.abs(np.fft.rfft(x))**2
+    total = p[1:].sum()
+    if total <= 0:
+        return False
+    if spec["type"] == "sine":
+        return bool(p[spec["cycles"]] >= .9*total)
+    if spec["type"] == "multisine":
+        return bool(p[spec["bins"]].sum() >= .9*total)
+    if spec["type"] == "chirp":
+        f = np.arange(len(p))*spec["sample_rate_hz"]/spec["samples"]
+        band = (f >= .5*spec["f_start_hz"]) & (f <= 1.5*spec["f_stop_hz"])
+        # A sweep fills its band; a few lines do not.
+        inside = p[band]
+        return bool(inside.sum() >= .9*total and np.sum(inside > 1e-3*inside.max()) > .2*band.sum()*.1+20)
+    half = spec["samples"]//2
+    odd = np.linalg.norm(x[:half]+x[half:]) <= .2*np.linalg.norm(x)
+    busy = np.mean(np.abs(x) > .05*np.abs(x).max())
+    return bool(odd and busy < min(.9, 6*spec["width_s"]*spec["sample_rate_hz"]/spec["samples"]+.05))
 
 
 def design_of(spec):
@@ -137,6 +202,46 @@ def save_record(path, rec, metadata):
                             metadata=json.dumps(metadata, allow_nan=False))
 
 
+LIVE_TIMESTAMPS = ("host_command_and_poll_not_hardware_timestamp", "hardware_trigger_timestamp")
+MOCK_LABELS = {"timestamp_source": "synthetic_host_window_not_adc", "trigger": "synthetic_generator_start"}
+MOCK_SENSE = "mock-ideal-sense"
+
+
+def _check_source(meta):
+    """Mode must agree with every other source label, in both directions.
+
+    This catches a relabelled file. It is consistency, not authentication: files carry
+    no signature.
+    """
+    s = meta["current_sense"]
+    if not isinstance(s, dict) or s.get("measured") is not True or not isinstance(s.get("calibration_id"), str):
+        raise ValueError("measured, calibrated current channel required")
+    sense = s["calibration_id"].strip()
+    if meta["mode"] == "mock":
+        if any(meta[k] != v for k, v in MOCK_LABELS.items()) or sense != MOCK_SENSE:
+            raise ValueError("mock record carries non-mock source labels")
+    elif meta["mode"] == "recorded_live":
+        if (meta["timestamp_source"] not in LIVE_TIMESTAMPS or "synthetic" in meta["trigger"].lower()
+                or "mock" in meta["trigger"].lower() or not sense or "mock" in sense.lower()
+                or "synthetic" in sense.lower()):
+            raise ValueError("recorded live data carry synthetic source labels")
+    else:
+        raise ValueError("invalid capture mode")
+
+
+def _check_window(window, excitation_s):
+    if not isinstance(window, (list, tuple)) or len(window) != 2 or any(type(v) is not int for v in window):
+        raise ValueError("invalid capture window")
+    a, b = window
+    if not 0 <= a < b:
+        raise ValueError("invalid capture window")
+    span = (b-a)/1e9
+    # The bracket must contain the excitation and must not be so wide that a pose
+    # association against it would mean nothing.
+    if span < .95*excitation_s or span > 4*excitation_s+1.0:
+        raise ValueError("capture window is inconsistent with the excitation length")
+
+
 @dataclass(frozen=True)
 class LoadedRecord:
     record: RawRecord
@@ -159,39 +264,42 @@ def load_record(path, *, pose=None):
         meta = json.loads(str(d["metadata"].item()))
         rx, cur = np.array(d["rx_v"]), np.array(d["current_a"])
     missing = [k for k in REQUIRED_METADATA if k not in meta]
-    if missing or meta["schema"] != SCHEMA:
+    if not isinstance(meta, dict) or missing or meta["schema"] != SCHEMA:
         raise ValueError(f"unsupported capture schema or missing metadata {missing}")
-    if meta["mode"] not in {"mock", "recorded_live"}:
-        raise ValueError("invalid capture mode")
     for k in ("capture_id", "request_id", "clock_id", "timestamp_source", "trigger"):
-        if not isinstance(meta[k], str) or not meta[k]:
+        if not isinstance(meta[k], str) or not meta[k].strip():
             raise ValueError(f"missing {k}")
-    check_spec(meta["waveform"])
-    if meta["waveform_sha256"] != waveform_hash(meta["waveform"]):
+    _check_source(meta)
+    spec = check_spec(meta["waveform"])
+    if meta["waveform_sha256"] != waveform_hash(spec):
         raise ValueError("waveform hash does not match the specification")
-    n, p = meta["samples_per_period"], meta["periods"]
-    if rx.ndim != 3 or rx.shape[1:] != (p, n) or cur.shape != (p, n) or n != meta["waveform"]["samples"]:
+    n = _integer(meta["samples_per_period"], "samples per period", 64, 65536)
+    p = _integer(meta["periods"], "periods", 1, 4096)
+    if rx.dtype.kind != "f" or cur.dtype.kind != "f":
+        raise ValueError("floating-point volts and amperes required")
+    if (rx.ndim != 3 or not 1 <= rx.shape[0] <= 8 or rx.shape[1:] != (p, n) or cur.shape != (p, n)
+            or n != spec["samples"]):
         raise ValueError("record shape does not match metadata")
     if not (np.isfinite(rx).all() and np.isfinite(cur).all()):
         raise ValueError("nonfinite samples")
     if meta["units"] != {"rx": "V", "current": "A"}:
         raise ValueError("rx in volts and current in amperes required")
-    s = meta["current_sense"]
-    if not isinstance(s, dict) or not s.get("calibration_id") or s.get("measured") is not True:
-        raise ValueError("measured, calibrated current channel required")
-    if not np.isclose(meta["sample_rate_hz"], meta["waveform"]["sample_rate_hz"], rtol=1e-12):
+    full = _number(meta["adc_full_scale_v"], "ADC full scale", 1e-3, 100.0)
+    if np.max(np.abs(rx)) > full*(1+1e-6):
+        raise ValueError("samples exceed the ADC full scale")
+    bits = _integer(meta["adc_bits"], "ADC bits", 4, 24)
+    _number(meta["rx_gain"], "receiver gain", 1e-3, 1e6)
+    if type(meta["specimen_present"]) is not bool:
+        raise ValueError("specimen_present must be true or false")
+    if not np.isclose(_number(meta["sample_rate_hz"], "sample rate", 1e3, 125e6), spec["sample_rate_hz"], rtol=1e-12):
         raise ValueError("sample rate mismatch")
-    a, b = meta["window_ns"]
-    if type(a) is not int or type(b) is not int or a >= b:
-        raise ValueError("invalid capture window")
-    if meta["mode"] == "mock" and meta["timestamp_source"] != "synthetic_host_window_not_adc":
-        raise ValueError("mock timestamp source mismatch")
-    if not np.isfinite(meta["rx_gain"]) or meta["rx_gain"] <= 0:
-        raise ValueError("invalid receiver gain")
+    if np.max(np.abs(cur)) <= 0 or not current_matches(spec, cur):
+        raise ValueError("measured current does not belong to the stated waveform")
+    _check_window(meta["window_ns"], n/spec["sample_rate_hz"]*p)
     rec = RawRecord(np.arange(n)/meta["sample_rate_hz"], rx, cur, float(meta["sample_rate_hz"]), float(meta["rx_gain"]),
                     np.eye(4) if pose is None else np.asarray(pose, float),
                     {"mode": meta["mode"], "synthetic": meta["mode"] == "mock", "capture_id": meta["capture_id"],
-                     "adc_full_scale_v": meta["adc_full_scale_v"]})
+                     "adc_full_scale_v": full, "adc_lsb_v": 2*full/2**bits})
     return LoadedRecord(rec, meta, digest)
 
 
@@ -219,8 +327,8 @@ class WaveformClient:
         c = await self.call("capabilities", {})
         s = await self.call("status", {})
         if (c.get("schema") != SCHEMA or c.get("mode") != "mock" or c.get("live_enabled") is not False
-                or s.get("clock_id") != self.clock_id or s.get("stop_latched") or s.get("busy")
-                or s.get("output_enabled") is not False):
+                or s.get("clock_id") != self.clock_id or s.get("stop_latched") is not False
+                or s.get("busy") is not False or s.get("output_enabled") is not False):
             raise RuntimeError("instrument identity, mode or permission mismatch")
         if not set(WAVEFORM_TYPES) <= set(c.get("waveforms", [])) or "current" not in c.get("channels", {}):
             raise RuntimeError("instrument lacks a required capability")
@@ -246,6 +354,8 @@ class WaveformClient:
             if not path.is_relative_to(self.root) or not path.is_file():
                 raise RuntimeError("capture path outside session")
             rec = load_record(path)
+            if rec.metadata["mode"] != "mock":
+                raise RuntimeError("mock client received a non-mock record")
             if (rec.metadata["request_id"] != request or rec.metadata["clock_id"] != self.clock_id
                     or rec.metadata["waveform"] != spec or rec.metadata["periods"] != periods):
                 raise RuntimeError("capture does not answer the request")
@@ -270,19 +380,30 @@ class ReplaySource:
         self.evidence = dict(evidence or {})
 
     def load(self):
-        out, seen = [], set()
+        out, ids, requests, contents = [], set(), set(), set()
         for p in self.paths:
             r = load_record(p)
-            if r.metadata["capture_id"] in seen:
+            m = r.metadata
+            body = hashlib.sha256(r.record.rx_v.tobytes()+r.record.current_a.tobytes()).hexdigest()
+            if m["capture_id"] in ids or m["request_id"] in requests or body in contents:
                 raise ValueError("duplicate capture")
-            seen.add(r.metadata["capture_id"])
-            if r.metadata["mode"] == "recorded_live":
+            ids.add(m["capture_id"])
+            requests.add(m["request_id"])
+            contents.add(body)
+            if m["mode"] == "recorded_live":
                 for k in ("bench_validation_id", "timing_validation_id", "current_calibration_id"):
-                    if not isinstance(self.evidence.get(k), str) or not self.evidence[k]:
+                    if not isinstance(self.evidence.get(k), str) or not self.evidence[k].strip():
                         raise ValueError(f"recorded live data needs independent {k}")
+                if self.evidence["current_calibration_id"].strip() != m["current_sense"]["calibration_id"].strip():
+                    raise ValueError("current calibration does not match the record")
             out.append(r)
+        if len({r.metadata["mode"] for r in out}) != 1:
+            raise ValueError("mock and recorded live captures cannot be mixed")
         if len({r.metadata["clock_id"] for r in out}) != 1:
             raise ValueError("captures from different clocks")
+        spans = sorted(tuple(r.metadata["window_ns"]) for r in out)
+        if any(b[0] < a[1] for a, b in zip(spans, spans[1:])):
+            raise ValueError("capture windows overlap")
         return out
 
 

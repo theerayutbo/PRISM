@@ -23,12 +23,14 @@ from .conventions import axis, pack, positive, unpack
 
 # ---------------------------------------------------------------- grids
 
-def relaxation_grid(omega, *, per_decade=12, extend_decades=0.5, mode="log"):
+def relaxation_grid(omega, *, per_decade=12, extend_decades=0.5, extend_slow=2.5, mode="log"):
     """Candidate zeta (rad/s).
 
     mode="sweep" uses the sweep frequencies themselves (K = N, as in the paper).
-    mode="log" is a uniform log grid extended past the sweep by `extend_decades`.
-    Relaxations outside the sweep are only weakly visible; see `identifiability`.
+    mode="log" is a log grid: `per_decade` inside the sweep and `extend_decades` above it,
+    4 per decade for `extend_slow` decades below it. The slow extension is essential: a
+    relaxation slower than the sweep adds a constant to Re(lambda), and without a slow
+    candidate a fixed DC limit would force that constant onto in-band terms.
     """
     w = axis(omega, "omega")
     if mode == "sweep":
@@ -36,12 +38,13 @@ def relaxation_grid(omega, *, per_decade=12, extend_decades=0.5, mode="log"):
     if mode != "log":
         raise ValueError("grid mode must be 'log' or 'sweep'")
     per = positive(per_decade, "per_decade")
-    if not np.isfinite(extend_decades) or not 0 <= extend_decades <= 3:
-        raise ValueError("extension must be within 0 to 3 decades")
-    lo = np.log10(w[0])-extend_decades
-    hi = np.log10(w[-1])+extend_decades
-    n = max(2, int(np.ceil((hi-lo)*per))+1)
-    return np.logspace(lo, hi, n)
+    for v in (extend_decades, extend_slow):
+        if not np.isfinite(v) or not 0 <= v <= 4:
+            raise ValueError("extension must be within 0 to 4 decades")
+    lo, hi = np.log10(w[0]), np.log10(w[-1])+extend_decades
+    main = np.linspace(lo, hi, max(2, int(np.ceil((hi-lo)*per))+1))
+    slow = lo-np.arange(int(np.ceil(extend_slow*4)), 0, -1)/4 if extend_slow > 0 else np.empty(0)
+    return 10**np.r_[slow, main]
 
 
 def refine_grid(zeta, c, *, points=6):
@@ -433,20 +436,60 @@ def fd_to_td(omega, values, t_s, **kw):
     return fit.td(t), fit, (t >= 1/hi) & (t <= 1/lo)
 
 
+def late_rate(t_s, values, *, sigma=None, points=5):
+    """Local decay rate -d ln(lambda)/dt at the end of the record, and its std.
+
+    Uses the last gates that stand above three sigma (or above 1e-6 of the peak).
+    """
+    t, y = axis(t_s, "t"), np.abs(np.asarray(values, float))
+    s = None if sigma is None else np.broadcast_to(np.asarray(sigma, float), y.shape)
+    floor = 1e-6*y.max() if s is None else 3*s
+    good = np.flatnonzero(y > floor)
+    if len(good) < 3:
+        return 0.0, np.inf, float(t[-1])
+    idx = good[-points:]
+    w = np.ones(len(idx)) if s is None else y[idx]/s[idx]
+    a = np.column_stack([np.ones(len(idx)), -t[idx]])*w[:, None]
+    c = np.linalg.pinv(a)
+    coef = c@(np.log(y[idx])*w)
+    std = np.sqrt(np.sum(c[1]**2)) if s is not None else 0.0
+    return float(coef[1]), float(std), float(t[idx[-1]])
+
+
+COMPLETE_DECAY = 2.0
+
+
+def decay_complete(t_s, values, *, sigma=None):
+    """Whether the gates reach far enough to exclude slower relaxations in practice.
+
+    The absolute spectrum of a decay needs the assumption that nothing slower than
+    1/t_last exists: such a term would be almost invisible in the gates and yet shift
+    Re(lambda) by its whole amplitude. The assumption is accepted only if the decay has
+    become steep at its last visible gate: rate * t >= 2, less two standard deviations.
+    """
+    rate, std, last = late_rate(t_s, values, sigma=sigma)
+    value = (rate-2*std)*last if np.isfinite(std) else 0.0
+    return bool(value >= COMPLETE_DECAY), {"rate_rad_s": rate, "rate_std_rad_s": std, "last_visible_s": last,
+                                           "rate_times_t": float(rate*last)}
+
+
 def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, **kw):
     """Decay to spectrum, with the limits stated explicitly.
 
     Returned keys:
-      difference     lambda(w) - lambda(0), from the visible relaxations
-      absolute       only when dc_limit is supplied, else None
-      supported      1/t_last <= w <= 1/t_first
-      missing_bound  |error| upper bound from relaxations faster than 1/t_first,
-                     available only if the caller bounds their total amplitude
-      not_identifiable   plain-language list of what the data cannot give
+      difference       lambda(w) - lambda(0) from the visible relaxations only
+      absolute         only with dc_limit and a complete decay, else None
+      supported        1/t_last <= w <= 1/t_first, and the decay is complete
+      supported_imag   the band alone: slow terms hardly change the imaginary part
+      decay_complete   see `decay_complete`
+      missing_bound    |error| bound from relaxations faster than 1/t_first, only if the
+                       caller bounds their total amplitude
+      not_identifiable plain-language list of what the data cannot give
     """
     w = axis(omega, "omega")
     fit = fit_td(t_s, values, **kw)
     lo, hi = fit.band_rad_s
+    done, detail = decay_complete(t_s, values, sigma=kw.get("sigma"))
     diff = fit.fd_minus_dc(w)
     bound = None
     if fast_amplitude_bound is not None:
@@ -454,14 +497,16 @@ def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, **kw):
         x = w/hi
         bound = b*x/np.sqrt(1+x*x)
     limits = [f"relaxations faster than {hi:.6g} rad/s decay before the first gate",
-              f"relaxations slower than {lo:.6g} rad/s are not separable from an offset",
+              f"relaxations slower than {lo:.6g} rad/s: they shift Re(lambda) by their whole amplitude",
               "the instantaneous term c0*delta(t), hence lambda(inf)"]
     if kw.get("dc_limit") is None:
         limits.append("the DC limit lambda(0); only lambda(w)-lambda(0) is returned")
-    return {"omega_rad_s": w, "difference": diff,
-            "absolute": None if fit.c0 is None else fit.fd(w),
-            "supported": (w >= lo) & (w <= hi), "missing_bound": bound,
-            "band_rad_s": (lo, hi), "not_identifiable": limits, "fit": fit}
+    if not done:
+        limits.append("the real part at all frequencies, because the decay is not complete at the last gate")
+    band = (w >= lo) & (w <= hi)
+    return {"omega_rad_s": w, "difference": diff, "absolute": fit.fd(w) if fit.c0 is not None and done else None,
+            "supported": band & done, "supported_imag": band, "decay_complete": done, "decay": detail,
+            "missing_bound": bound, "band_rad_s": (lo, hi), "not_identifiable": limits, "fit": fit}
 
 
 def bootstrap(evaluate, data, sigma, *, n=100, seed=0):
@@ -852,6 +897,6 @@ def rotate_frame(tensors, frame):
 
 
 __all__ = ["DSRF", "TensorDSRF", "relaxation_grid", "refine_grid", "time_grid_to_zeta", "fd_kernel", "td_kernel",
-           "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "bootstrap", "identifiability",
+           "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "late_rate", "decay_complete", "bootstrap", "identifiability",
            "fit_tensor_fd", "fit_tensor_td", "tensor_draws", "fit_common_frame_fd", "joint_diagonalise", "eigen_report", "rotate_frame",
            "pack", "unpack"]

@@ -101,6 +101,13 @@ def test_time_zero_refuses_unresolved_or_missing_edge():
         time_zero(t, np.zeros(50))
 
 
+def test_unresolved_edge_is_reported_as_timing_uncertainty():
+    slow, _ = records(poses=scan_poses(1), obj=truth().fd)
+    tr = extract(slow[0][0], half_samples=N//2, saturation_v=.99, holdoff_s=3e-6, air=slow[0][1])
+    assert 0 < tr.diagnostics["time_zero_resolution_s"] < 1/FS
+    assert tr.diagnostics["edge_samples"] >= 0
+
+
 def test_receiver_saturation_moves_first_usable_gate():
     lo, _ = records(poses=scan_poses(1), obj=truth().fd, gain=5.)
     hi, _ = records(poses=scan_poses(1), obj=truth().fd, gain=200.)

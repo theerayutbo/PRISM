@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .conventions import axis, positive
+from .fd_inversion import with_quantisation
 
 
 def tukey(n, fraction):
@@ -156,6 +157,7 @@ def analyse(record, design, analysis_hz, *, settle_periods=1, saturation_v=None,
     i = np.fft.rfft(record.current_a[settle_periods:], axis=-1)[..., 1:n//2]*2/n
     f = np.arange(1, n//2)*design.sample_rate_hz/n
     z, s, bias, coh = deconvolve(v, i, regularisation=regularisation)
+    s = with_quantisation(s, record, np.maximum(np.abs(i.mean(0)), 1e-300)[None], n)
     c = z.shape[0]
     out = np.full((len(targets), c), np.nan+0j)
     sig = np.full((len(targets), c), np.nan)

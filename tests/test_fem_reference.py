@@ -45,6 +45,8 @@ def test_interpolator_refuses_extrapolation_and_continues_low_frequency(tmp_path
     assert np.allclose(f(q)[:, 0, 0], sphere_spectrum(q, .004, 35e6), rtol=2e-3)
     with pytest.raises(ValueError):
         f(np.array([2e6]))
+    held = interpolator(read_sweep(tmp_path/"a", case_id="x"), hold_above=True)(np.array([2e6]))[0]
+    assert np.allclose(held, m[-1])
     low = f(np.array([0., 10.]))[:, 0, 0]
     assert low[0].imag == 0 and np.isclose(low[1].imag, m[0, 0, 0].imag*.1)
 

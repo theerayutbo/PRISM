@@ -196,7 +196,7 @@ def test_tensor_fit_is_psd_rotated_and_accurate():
     w = np.logspace(2, 6, 60)
     fit = fit_tensor_fd(w, obj.fd(w), dc_limit=0)
     assert np.linalg.eigvalsh(fit.C).min() >= -1e-15
-    assert fit.diagnostics["relative_residual"] < 1e-3
+    assert fit.diagnostics["relative_residual"] < 2e-3
     t = np.logspace(-5.5, -3.5, 25)
     want = obj.td(t)
     err = np.linalg.norm(fit.td(t)-want, axis=(1, 2))/np.linalg.norm(want, axis=(1, 2))

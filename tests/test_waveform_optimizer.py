@@ -220,6 +220,38 @@ def test_adaptive_poses_beat_repeating_one_pose():
     assert a.status()["expected_relative_error"] < .5*b.status()["expected_relative_error"]
 
 
+def test_planner_counts_only_waveforms_that_were_used():
+    """Strong candidates on the shortlist must not vouch for weak data."""
+    weak = Candidate("sine", {"frequencies_hz": [8e4, 9e4], "periods": 3, "amplitude_v": .001})
+    planner = AdaptivePlanner(SC, [weak, MS, SINE], stop=StopRule(max_relative_error=10., min_poses=8))
+    for p in scan_poses(20, seed=3):
+        planner.update(weak, p)
+    st = planner.status()
+    assert st["min_material_distance"] < 5 and st["action"] != "STOP_SUFFICIENT"
+
+
+def test_pulse_has_to_let_the_receiver_recover():
+    assert "receiver_recovery" not in predict(SC, PULSE).violations
+    slow = replace(SC, mutual_h=3e-5, rx_bandwidth_hz=1e5)
+    p = predict(slow, PULSE)
+    assert "receiver_recovery" in p.violations and p.rx_peak_v > 1 and p.detail["recovery_s"] > 8e-6
+    # At extreme gain the object response alone overloads the converter at the first gate.
+    for cand in (PULSE, MS, SINE, CHIRP):
+        assert "receiver_headroom" in predict(replace(SC, rx_gain=50000., mutual_h=0.), cand).violations
+
+
+def test_chirp_prediction_does_not_reuse_bins():
+    def total(points):
+        p = predict(SC, Candidate("chirp", {**CHIRP.params, "analysis_points": points}))
+        return np.trace(p.spectral_information)
+    assert total(60) < 1.4*total(20)
+
+
+def test_snapped_tones_stay_inside_the_band():
+    p = predict(SC, Candidate("multisine", {"frequencies_hz": [100., 1e3, 1e4], "periods": 8, "amplitude_v": 1.}))
+    assert p.axis[0] >= SC.constraints.f_min_hz
+
+
 def test_no_feasible_waveform_is_an_error():
     planner = AdaptivePlanner(replace(SC, constraints=Constraints(max_drive_v=1e-6)), [MS])
     with pytest.raises(ValueError):

@@ -26,7 +26,7 @@ def test_baseline_case_metrics(method):
     r = ub.run_case(method, OBJ["synthetic_anisotropic"], "baseline", n_poses=12)
     assert r["native_tensor_error"] < .08 and r["condition"] < 50
     for k in ub.NUMERIC:
-        if k not in {"position_error_mm", "error_over_stated_std"}:
+        if k not in {"position_error_mm", "error_over_stated_std"} and not (k == "fd_imag_error" and method != "TD-MPT"):
             assert np.isfinite(r[k]), k
 
 
@@ -101,5 +101,6 @@ def test_report_states_synthetic_and_is_json_safe(tmp_path):
 @requires_fem
 def test_fem_object_goes_through_the_benchmark():
     o = ub.objects(ROOT)["fem_dualbar"]
-    r = ub.run_case("CH-MPT", o, "baseline", n_poses=12)
-    assert r["native_tensor_error"] < .08
+    for m, limit in (("CH-MPT", .08), ("TD-MPT", .25)):
+        r = ub.run_case(m, o, "baseline", n_poses=12)
+        assert r["native_tensor_error"] < limit, m

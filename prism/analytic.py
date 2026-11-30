@@ -142,3 +142,36 @@ def synthetic_object(*, scale_m=.01, conductivity_s_m=3e7, aspect=(1., .7, .45),
     c = np.asarray(keep_c)
     dc = np.zeros((3, 3)) if dc is None else np.asarray(dc, float)
     return RelaxationTensor(np.asarray(keep_z), c, dc-c.sum(0))
+
+
+@dataclass(frozen=True)
+class ClosedFormObject:
+    """Anisotropic test body: one closed-form sphere response per principal axis.
+
+    Not a solution for a real ellipsoid. Its spectrum is the coth expression, i.e. an
+    infinite relaxation series, so it is not a member of any finite DSRF family. Parts
+    with different rotations make the principal axes turn with frequency.
+    """
+    parts: tuple                     # ((radii (3,), conductivity, rotation (3,3)), ...)
+    poles: int = 1500
+
+    def fd(self, omega):
+        w = np.asarray(omega, float)
+        out = np.zeros((len(w), 3, 3), complex)
+        for radii, sigma, rot in self.parts:
+            lam = np.stack([sphere_spectrum(w, a, sigma) for a in radii], axis=1)
+            out += np.einsum("ij,wj,kj->wik", rot, lam, rot)
+        return (out+out.swapaxes(1, 2))/2
+
+    def td(self, t_s):
+        t = np.asarray(t_s, float)
+        if np.any(t <= 0):
+            raise ValueError("time-domain tensor is defined for t > 0")
+        out = np.zeros((len(t), 3, 3))
+        for radii, sigma, rot in self.parts:
+            lam = np.empty((len(t), 3))
+            for j, a in enumerate(radii):
+                z, c, _ = sphere_relaxations(a, sigma, 1.0, self.poles)
+                lam[:, j] = (c*z*np.exp(-np.minimum(t[:, None]*z, 700))).sum(1)
+            out += np.einsum("ij,tj,kj->tik", rot, lam, rot)
+        return (out+out.swapaxes(1, 2))/2

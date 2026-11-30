@@ -91,6 +91,10 @@ class SampledCurrent:
             raise ValueError("periodic record must close on itself")
         if not self.periodic and (abs(i[0]) > 1e-3*peak or abs(i[-1]) > 1e-3*peak):
             raise ValueError("non-periodic current must start and end at zero")
+        if not self.periodic:
+            # A tolerated nonzero end would be a hidden step; close the record exactly.
+            i = i.copy()
+            i[[0, -1]] = 0.0
         object.__setattr__(self, "t_s", t)
         object.__setattr__(self, "i_a", i)
 

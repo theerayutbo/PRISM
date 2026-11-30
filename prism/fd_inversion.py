@@ -117,17 +117,26 @@ def invert_spectrum(spectrum, probe, *, position_m=None, bounds=None, max_condit
         rank.append(q["rank"])
         if q["tensor"] is not None:
             tensors[k] = q["tensor"]
-            std[k] = q["component_std_noise_only"]
+            # Birge scaling: a residual above the noise widens the stated uncertainty.
+            birge = max(1.0, q["normalized_residual_rms"] or 1.0)
+            std[k] = q["component_std_noise_only"]*birge
             _, sv, vh = np.linalg.svd(a/s[k][:, None], full_matrices=False)
-            cov[k] = (vh.T/sv**2)@vh
-    if loc is not None and np.isfinite(loc["covariance_m2"]).all() and np.isfinite(std).all():
-        rng = np.random.default_rng(seed)
-        draws = []
-        for r in rng.multivariate_normal(position, loc["covariance_m2"], size=30):
-            x, *_ = np.linalg.lstsq(probe.design(r, spectrum.poses), y.T, rcond=None)
-            draws.append(x.T)
-        spread = np.std(np.asarray(draws), axis=0, ddof=1)
-        std = np.sqrt(std**2+np.abs(spread)**2)
+            cov[k] = (vh.T/sv**2)@vh*birge**2
+    solved = np.isfinite(std).all(axis=1)
+    if loc is not None and solved.any():
+        if np.isfinite(loc["covariance_m2"]).all():
+            rng = np.random.default_rng(seed)
+            draws = []
+            for r in rng.multivariate_normal(position, loc["covariance_m2"], size=30):
+                x, *_ = np.linalg.lstsq(probe.design(r, spectrum.poses), y.T, rcond=None)
+                draws.append(x.T)
+            d = np.asarray(draws)
+            spread = np.sqrt((d.real.var(0, ddof=1)+d.imag.var(0, ddof=1))/2)
+            std[solved] = np.sqrt(std[solved]**2+spread[solved]**2)
+        else:
+            # Unknown position error: no tensor component is known to better than itself.
+            size = np.linalg.norm(tensors[solved], axis=(1, 2))[:, None]
+            std[solved] = np.maximum(std[solved], size)
     good = np.isfinite(tensors).all(axis=(1, 2))
     return {"frequency_hz": spectrum.frequency_hz, "tensors": tensors, "component_std": std,
             "covariance": cov, "status": status, "normalized_rms": rms, "condition": cond, "rank": rank,
@@ -137,19 +146,37 @@ def invert_spectrum(spectrum, probe, *, position_m=None, bounds=None, max_condit
             "confidence": spectrum.confidence}
 
 
-def subtract(sample, air_before, air_after=None, *, max_drift_ohm=None):
+def pose_gap(a, b):
+    """(metres, degrees) between two poses."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    c = (np.trace(a[:3, :3].T@b[:3, :3])-1)/2
+    return float(np.linalg.norm(a[:3, 3]-b[:3, 3])), float(np.degrees(np.arccos(np.clip(c, -1, 1))))
+
+
+def check_background_pose(sample_pose, air_pose, tolerance):
+    """Raise unless the air pose is within (metres, degrees) of the sample pose."""
+    d, a = pose_gap(sample_pose, air_pose)
+    if d > tolerance[0] or a > tolerance[1]:
+        raise ValueError("background pose does not match")
+    return d, a
+
+
+STRICT_POSE = (1e-9, 1e-5)
+
+
+def subtract(sample, air_before, air_after=None, *, max_drift_ohm=None, pose_tolerance=STRICT_POSE):
     """Matched-pose background subtraction of per-pose spectra dictionaries.
 
     Each argument is dict(frequency_hz, z_ohm (F,C), sigma_ohm, pose). Drift between
-    the two air references is checked against an absolute budget.
+    the two air references is checked against an absolute budget. A nonzero
+    `pose_tolerance` (metres, degrees) must come from a measured background map.
     """
     for other in (air_before, air_after):
         if other is None:
             continue
         if not np.allclose(other["frequency_hz"], sample["frequency_hz"], rtol=1e-12):
             raise ValueError("background frequencies do not match")
-        if not np.allclose(other["pose"], sample["pose"], atol=1e-9):
-            raise ValueError("background pose does not match")
+        check_background_pose(sample["pose"], other["pose"], pose_tolerance)
     b, bs = air_before["z_ohm"], air_before["sigma_ohm"]
     if air_after is not None:
         drift = float(np.max(np.abs(air_after["z_ohm"]-b)))
@@ -160,13 +187,20 @@ def subtract(sample, air_before, air_after=None, *, max_drift_ohm=None):
     return sample["z_ohm"]-b, np.sqrt(sample["sigma_ohm"]**2+bs**2)
 
 
-def stack(per_pose, *, confidence=None, meta=None):
-    """List of (frequency_hz, dz (F,C), sigma (F,C), pose) to SpectrumSet."""
+def stack(per_pose, *, confidence=None, meta=None, pool_sigma=True):
+    """List of (frequency_hz, dz (F,C), sigma (F,C), pose) to SpectrumSet.
+
+    pool_sigma replaces each sigma by its rms over poses. The receiver noise is common,
+    while a sigma from a few periods is itself noisy; weighting by it would favour poses
+    whose noise happened to look small and understate the final uncertainty.
+    """
     f = per_pose[0][0]
-    if any(not np.allclose(p[0], f, rtol=1e-12) for p in per_pose):
+    if any(len(p[0]) != len(f) or not np.allclose(p[0], f, rtol=1e-12) for p in per_pose):
         raise ValueError("every pose must cover the same frequencies")
-    return SpectrumSet(np.asarray(f, float), np.stack([p[1] for p in per_pose], axis=1),
-                       np.stack([p[2] for p in per_pose], axis=1),
+    sigma = np.stack([p[2] for p in per_pose], axis=1)
+    if pool_sigma:
+        sigma = np.broadcast_to(np.sqrt(np.mean(sigma**2, axis=1, keepdims=True)), sigma.shape).copy()
+    return SpectrumSet(np.asarray(f, float), np.stack([p[1] for p in per_pose], axis=1), sigma,
                        np.stack([p[3] for p in per_pose]), confidence, dict(meta or {}))
 
 
@@ -186,3 +220,12 @@ def ratio_statistics(num, den):
     e = (num-nm[..., None])-z[..., None]*(den-dm)
     var = np.sum(np.abs(e)**2, axis=-1)/(p-1)/p/np.abs(dm)**2
     return z, np.sqrt(var/2)
+
+
+def with_quantisation(sigma, record, current_a, samples):
+    """Add undithered rounding error to a phasor sigma. It does not fall with repeats."""
+    from .td_signal import quantisation_v
+    q = quantisation_v(record)
+    if q == 0.0:
+        return sigma
+    return np.sqrt(np.asarray(sigma)**2+(q*np.sqrt(2/samples)/np.asarray(current_a))**2)

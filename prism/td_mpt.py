@@ -55,7 +55,7 @@ class TDData:
         return (self.v/k).reshape(g, -1), (self.sigma/k).reshape(g, -1)
 
 
-def assemble(gate_list, poses, reference_a, *, meta=None):
+def assemble(gate_list, poses, reference_a, *, meta=None, pool_sigma=True):
     """Combine per-pose prism.td_signal.Gates. Gates missing at any pose are dropped."""
     if len(gate_list) != len(poses) or not gate_list:
         raise ValueError("one gate set per pose")
@@ -69,6 +69,9 @@ def assemble(gate_list, poses, reference_a, *, meta=None):
         picks.append(j)
     v = np.stack([g.v[:, j].T for g, j in zip(gate_list, picks)], axis=1)
     s = np.stack([g.sigma[:, j].T for g, j in zip(gate_list, picks)], axis=1)
+    if pool_sigma:
+        # Receiver noise is common to all poses; a per-pose estimate from few repeats is noisy.
+        s = np.broadcast_to(np.sqrt(np.mean(s**2, axis=1, keepdims=True)), s.shape).copy()
     center = np.mean([g.center[j] for g, j in zip(gate_list, picks)], axis=0)
     edges = np.mean([g.edges[j] for g, j in zip(gate_list, picks)], axis=0)
     return TDData(center, edges, v, s, np.asarray(poses, float), np.asarray(reference_a, float),
@@ -103,10 +106,12 @@ def solve_linear(data, probe, position_m, *, max_condition=1e4, nonnegative=Fals
         b = a/s[k][:, None]
         x, *_ = np.linalg.lstsq(b, y[k]/s[k], rcond=None)
         _, sv, vh = np.linalg.svd(b, full_matrices=False)
-        c = (vh.T/sv**2)@vh
+        r = np.sqrt(np.sum((b@x-y[k]/s[k])**2)/max(n-6, 1))
+        # Birge scaling: a residual above the noise widens the stated uncertainty.
+        c = (vh.T/sv**2)@vh*max(1.0, r)**2
         cov.append(c)
         std.append(np.sqrt(np.diag(c)))
-        rms.append(np.sqrt(np.sum((b@x-y[k]/s[k])**2)/max(n-6, 1)))
+        rms.append(r)
         m.append(x)
     tensors = unpack(np.asarray(m))
     if nonnegative:
@@ -308,14 +313,7 @@ def rx_pole_factor(zeta, pole_hz, order=2):
     return (1-x)**(-float(order))
 
 
-def relaxation_model(center_s, edges_s, tensors, *, factor, sigma=None, rx_pole_hz=None,
-                     rx_order=2, dc_limit=None, per_decade=8, iterations=6000, component_std=None, draws=0):
-    """Tensor DSRF of gated M_eff(t), undoing the pulse factor and the RX poles.
-
-    factor: callable zeta -> finite-pulse factor from measured current.
-    Returns a TensorDSRF whose td() is the ideal step-off response. With `draws` > 0
-    and `component_std`, also returns (zeta, C draws) from a bootstrap.
-    """
+def _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade):
     from .dsrf import time_grid_to_zeta
 
     def grid(slow):
@@ -325,18 +323,33 @@ def relaxation_model(center_s, edges_s, tensors, *, factor, sigma=None, rx_pole_
     def weight(q):
         f = np.asarray(factor(q), float)
         return f if rx_pole_hz is None else f*rx_pole_factor(q, rx_pole_hz, rx_order)
+    return grid, weight
 
-    def fit(z):
-        return fit_tensor_td(center_s, tensors, zeta=z, sigma=sigma, weight=weight, edges=edges_s,
-                             dc_limit=dc_limit, iterations=iterations)
-    model = fit(grid(0.0))
-    if not draws:
-        return model
-    # The bootstrap lets relaxations slower than the last gate back in, because the
-    # data cannot exclude them. The spread is therefore wider than the point fit.
-    wide = fit(grid(0.3))
-    c, _ = tensor_draws(wide, center_s, tensors, component_std, domain="td", weight=weight, edges=edges_s, n=draws)
-    return model, (wide.zeta, c)
+
+def relaxation_model(center_s, edges_s, tensors, *, factor, sigma=None, rx_pole_hz=None,
+                     rx_order=2, dc_limit=None, per_decade=8, iterations=6000):
+    """Tensor DSRF of gated M_eff(t), undoing the pulse factor and the RX poles.
+
+    factor: callable zeta -> finite-pulse factor from measured current.
+    Returns a TensorDSRF whose td() is the ideal step-off response.
+    """
+    grid, weight = _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade)
+    return fit_tensor_td(center_s, tensors, zeta=grid(0.0), sigma=sigma, weight=weight, edges=edges_s,
+                         dc_limit=dc_limit, iterations=iterations)
+
+
+def relaxation_draws(center_s, edges_s, tensors, component_std, *, factor, sigma, slow_decades=0.3,
+                     rx_pole_hz=None, rx_order=2, per_decade=8, iterations=6000, n=16):
+    """(zeta, C draws) of a bootstrap that lets relaxations slower than the last gate back in.
+
+    The data cannot exclude such terms, so the spread and the offset of these draws from
+    the point fit belong to the uncertainty.
+    """
+    grid, weight = _relaxation_setup(center_s, factor, rx_pole_hz, rx_order, per_decade)
+    wide = fit_tensor_td(center_s, tensors, zeta=grid(slow_decades), sigma=sigma, weight=weight, edges=edges_s,
+                         iterations=iterations)
+    c, _ = tensor_draws(wide, center_s, tensors, component_std, domain="td", weight=weight, edges=edges_s, n=n)
+    return wide.zeta, c
 
 
 def invert(data, probe, *, position_m=None, bounds=None, method="tensor", max_condition=1e4,

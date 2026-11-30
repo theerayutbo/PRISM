@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .conventions import axis, positive
-from .fd_inversion import ratio_statistics
+from .fd_inversion import ratio_statistics, with_quantisation
 from .signal import phasor
 
 
@@ -42,8 +42,8 @@ def plan(frequencies_hz, *, clock_hz=125e6, max_samples=16384, amplitude_v=1.0, 
         fs = clock_hz/dec
         n = max_samples
         cycles = max(min_cycles, int(round(f*n/fs)))
-        if not fs/(cycles*fs/n) >= 4:
-            raise ValueError(f"{f:g} Hz cannot be sampled")
+        if n/cycles < 4 or abs(cycles*fs/n/f-1) > .3:
+            raise ValueError(f"{f:g} Hz cannot be realised as a coherent tone")
         out.append(Tone(cycles, n, fs, positive(amplitude_v, "amplitude")))
     return out
 
@@ -59,6 +59,7 @@ def analyse(record, tone, *, settle_periods=1, saturation_v=None, min_current_a=
     if abs(i.mean()) < min_current_a:
         raise ValueError("current below quality threshold")
     z, s = ratio_statistics(v, i)
+    s = with_quantisation(s, record, abs(i.mean()), tone.samples)
     return {"frequency_hz": np.array([f]), "z_ohm": z[None], "sigma_ohm": s[None], "pose": record.pose,
             "current_a": np.array([abs(i.mean())])}
 

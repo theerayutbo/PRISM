@@ -2,7 +2,8 @@
 
 Purpose: test data with known ground truth from a forward model that the inverse
 engines do not share. Differences built in on purpose:
-  * object response from a callable M(w) (closed form or FEM interpolation), never DSRF
+  * object response from a callable M(w) supplied by the caller. The benchmark supplies
+    closed forms and FEM interpolation; unit tests also use finite pole sums
   * multi-turn winding section instead of one filament
   * voltage drive through a loaded coil circuit, so current is not the command
   * RX bandwidth, ADC quantisation and clipping, noise, clock and timing errors
