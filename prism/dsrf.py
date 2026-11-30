@@ -657,7 +657,7 @@ def joint_diagonalise(matrices, *, weights=None, sweeps=100, tolerance=1e-13):
     return d
 
 
-def eigen_report(tensors, *, degenerate_ratio=0.05):
+def eigen_report(tensors, *, degenerate_ratio=0.05, component_std=None):
     """Check the common-eigenvector assumption behind eigenvalue spectra.
 
     For complex input, the real and imaginary parts are treated as separate real
@@ -669,6 +669,9 @@ def eigen_report(tensors, *, degenerate_ratio=0.05):
     1 percent of the peak are ignored). That is the error made by quoting only the
     eigenvalue curves; the assumption is accepted if it is at most 2 percent.
     Isotropic objects report 0 and `isotropic`.
+
+    component_std (N,6) raises the tolerance to what noise alone would produce:
+    2 percent plus three times the relative noise of that row.
     """
     m = np.asarray(tensors)
     pack(m)
@@ -686,11 +689,22 @@ def eigen_report(tensors, *, degenerate_ratio=0.05):
     off = np.sum(rd**2)-np.sum(np.diagonal(rd, axis1=1, axis2=2)**2)
     leakage = 0.0 if isotropic else float(np.sqrt(max(off, 0)/aniso))
     worst = 0.0
+    supported = True
     if not isotropic:
         row = np.sum(parts**2, axis=(1, 2))
+        tol = np.full(len(parts), 0.02)
+        if component_std is not None:
+            cs = np.asarray(component_std, float)
+            if cs.shape != (len(m), 6):
+                raise ValueError("component_std must be (N,6)")
+            off_noise = np.sqrt(2*np.sum(cs[:, 3:]**2, axis=1))
+            off_noise = np.tile(off_noise, len(parts)//len(m))
+            tol = tol+3*off_noise/np.sqrt(np.maximum(row, 1e-300))
         roff = np.sum(rd**2, axis=(1, 2))-np.sum(np.diagonal(rd, axis1=1, axis2=2)**2, axis=1)
         keep = row >= (0.01**2)*row.max()
-        worst = float(np.sqrt(np.max(np.maximum(roff[keep], 0)/row[keep])))
+        ratio = np.sqrt(np.maximum(roff[keep], 0)/row[keep])
+        worst = float(np.max(ratio))
+        supported = bool(np.all(ratio <= tol[keep]))
     # Stable order: by mean magnitude, largest first.
     order = np.argsort(-np.mean(np.abs(diag), axis=0), kind="stable")
     d = d[:, order]
@@ -704,7 +718,37 @@ def eigen_report(tensors, *, degenerate_ratio=0.05):
     return {"frame": d, "eigenvalues": diag, "leakage": leakage, "worst_row_leakage": worst,
             "isotropic": isotropic,
             "degenerate_pairs": [g < degenerate_ratio for g in gaps], "relative_gaps": gaps,
-            "common_frame_supported": bool(isotropic or worst <= 0.02)}
+            "common_frame_supported": bool(isotropic or supported)}
+
+
+def fit_common_frame_fd(omega, tensors, *, dc_limit=None, sigma=None, ridge=None, refine=3):
+    """Tensor DSRF through the principal values (the paper's route), with refinement.
+
+    Only valid if `eigen_report` supports a common frame; raises otherwise. More
+    accurate than the fixed-grid tensor fit at late times.
+    """
+    rep = eigen_report(tensors)
+    if not rep["common_frame_supported"]:
+        raise ValueError("eigenvectors change with frequency; use fit_tensor_fd")
+    d = rep["frame"]
+    dc = None
+    if dc_limit is not None:
+        dc = np.zeros((3, 3)) if np.isscalar(dc_limit) and dc_limit == 0 else np.asarray(dc_limit, float)
+    fits = []
+    for j in range(3):
+        lim = None if dc is None else float(d[:, j]@dc@d[:, j])
+        fits.append(fit_fd(omega, rep["eigenvalues"][:, j], dc_limit=lim, sigma=sigma, ridge=ridge, refine=refine))
+    z = np.unique(np.concatenate([f.zeta for f in fits]))
+    c = np.zeros((len(z), 3, 3))
+    c0 = np.zeros((3, 3))
+    for j, f in enumerate(fits):
+        o = np.outer(d[:, j], d[:, j])
+        np.add.at(c, np.searchsorted(z, f.zeta), f.c[:, None, None]*o)
+        c0 += f.c0*o
+    res = max(f.diagnostics["relative_residual"] for f in fits)
+    return TensorDSRF(z, c, c0, fits[0].band_rad_s, "fd",
+                      {"relative_residual": res, "route": "common_frame", "converged": True,
+                       "leakage": rep["worst_row_leakage"]})
 
 
 def rotate_frame(tensors, frame):
@@ -715,5 +759,5 @@ def rotate_frame(tensors, frame):
 
 __all__ = ["DSRF", "TensorDSRF", "relaxation_grid", "refine_grid", "time_grid_to_zeta", "fd_kernel", "td_kernel",
            "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "bootstrap", "identifiability",
-           "fit_tensor_fd", "fit_tensor_td", "joint_diagonalise", "eigen_report", "rotate_frame",
+           "fit_tensor_fd", "fit_tensor_td", "fit_common_frame_fd", "joint_diagonalise", "eigen_report", "rotate_frame",
            "pack", "unpack"]
