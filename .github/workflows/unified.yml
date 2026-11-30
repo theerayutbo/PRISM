@@ -5,10 +5,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -18,7 +21,7 @@ jobs:
         with:
           path: prism
           persist-credentials: false
-      # GPL-3.0 upstream. Only its own validation CSV files are read, at test time.
+      # GPL-3.0 upstream. Only its own validation CSV and mesh files are read, at test time.
       - uses: actions/checkout@v4
         with:
           repository: theerayutbo/MPT-Calculator
@@ -29,6 +32,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             Tests/Validation_Standards/**/Data/*.csv
+            Tests/Validation_Standards/**/Input_files/*.zip
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -40,7 +44,7 @@ jobs:
           PRISM_MPT_CALCULATOR: ${{ github.workspace }}/MPT-Calculator
         run: |
           python -m pytest -q -rs | tee pytest.log
-          ! grep -q 'no MPT-Calculator checkout' pytest.log
+          ! grep -q 'no MPT-Calculator' pytest.log
   benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 45

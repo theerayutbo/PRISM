@@ -11,7 +11,7 @@ from prism.fem_reference import upstream_validation_sweeps
 from prism.relaxation_bounds import (NONMAGNETIC, UNIVERSAL_CONDUCTIVITY, WEAKLY_MAGNETIC, ObjectPrior, Quantity, bounds_with_fem, checked_bounds,
                                      fem_constraints, fem_mesh_path, mesh_outer_radius, rate_bounds, slowest_significant,
                                      sphere_slowest)
-from .fem_data import ROOT, requires_fem
+from .fem_data import ROOT, requires_mesh
 
 MU0 = 4e-7*np.pi
 EXACT = Quantity(1., 1., "exactly nonmagnetic", "assumed", 1.0)
@@ -196,7 +196,7 @@ def bank():
     return sw, {k: mesh_outer_radius(fem_mesh_path(ROOT, k)) for k in sw}
 
 
-@requires_fem
+@requires_mesh
 def test_every_fem_reference_respects_its_own_sphere_bound(bank):
     sw, radii = bank
     p = ObjectPrior(Quantity.around(.007, .02, "x"), Quantity(1, 200, "x", "assumed", 1.), Quantity.around(2e7, .05, "x"))
@@ -209,7 +209,7 @@ def test_every_fem_reference_respects_its_own_sphere_bound(bank):
     assert f["qualified_envelope_rad_s"] is None and f["envelope_rad_s"][0] > 0
 
 
-@requires_fem
+@requires_mesh
 def test_fem_scaling_follows_size_and_conductivity(bank):
     sw, radii = bank
     one = {"OCC_dualbar": sw["OCC_dualbar"]}
@@ -220,7 +220,7 @@ def test_fem_scaling_follows_size_and_conductivity(bank):
     assert np.allclose(np.array(y)*4, x, rtol=1e-6) and np.allclose(np.array(z)*2, x, rtol=1e-6)
 
 
-@requires_fem
+@requires_mesh
 def test_fem_constrains_what_is_plausible_and_never_moves_the_bound(bank):
     sw, radii = bank
     b = bounds_with_fem(prior(), sw, outer_radius_alpha=radii)
@@ -236,7 +236,7 @@ def test_fem_constrains_what_is_plausible_and_never_moves_the_bound(bank):
     assert b.lower <= lo <= hi
 
 
-@requires_fem
+@requires_mesh
 def test_fem_needs_radius_and_conductivity(bank):
     sw, _ = bank
     f = fem_constraints(prior(), sw)

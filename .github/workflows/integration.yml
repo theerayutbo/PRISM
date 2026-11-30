@@ -5,10 +5,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   mock-integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       RP_MODE: mock
       RP_ALLOW_TX: 'false'
@@ -40,7 +43,11 @@ jobs:
           python -m pip install './core[dev]' './spatial[test]' './prism[test,instrument,classification]'
       - run: cd core && python -m pytest -q
       - run: cd spatial && python -m pytest -q
-      - run: cd prism && python -m pytest -q
+      # The long synthetic physics tests run in the unified and baseline workflows.
+      - run: >-
+          cd prism && python -m pytest -q
+          --ignore=tests/test_unified.py --ignore=tests/test_unified_session.py --ignore=tests/test_unified_benchmark.py
+          --ignore=tests/test_identifiability.py --ignore=tests/test_waveform_identifiability.py
       - name: Actual stdio MCP integration (mock only)
         working-directory: prism
         run: |
