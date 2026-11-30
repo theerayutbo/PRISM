@@ -113,6 +113,7 @@ def main():
     p.add_argument("--unified",action="store_true",help="Serve the unified MPT view at /unified (synthetic session)")
     p.add_argument("--unified-waveform",choices=["sine","pulse","multisine","chirp","auto"],default="auto")
     p.add_argument("--unified-object",default="synthetic_anisotropic")
+    p.add_argument("--unified-slowest-rate",type=float,help="Stated lower bound on relaxation rates (rad/s) for pulse scans")
     p.add_argument("--mpt-calculator",help="MPT-Calculator checkout, enables --unified-object fem_dualbar")
     args=p.parse_args()
     mode="replay" if args.replay else "mock"
@@ -141,7 +142,7 @@ def main():
     if args.unified:
         from .unified_session import SessionRunner
         runner=SessionRunner(waveform=args.unified_waveform,object_name=args.unified_object,
-                             fem_root=args.mpt_calculator).start()
+                             fem_root=args.mpt_calculator,slowest_rate_rad_s=args.unified_slowest_rate).start()
     class Handler(BaseHTTPRequestHandler):
         timeout=10  # an idle connection must not block the single-threaded server
         def local_host(self):

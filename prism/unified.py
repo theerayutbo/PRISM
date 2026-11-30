@@ -472,27 +472,36 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
     pulsed = model.td(data.center_s, weight=w)
     amp = np.linalg.norm(step, axis=(1, 2))/np.maximum(np.linalg.norm(pulsed, axis=(1, 2)), 1e-300)
     loc = out["location"]
-    # The draws always admit relaxations down to 1.5 decades below the last gate; their
-    # spread is what the stated uncertainty of step response and spectrum is made of.
+    # What the gates can say about slow relaxations is limited: the finite pulse
+    # suppresses them and the data often fit equally well with and without. Two checks,
+    # both on the gates: the late slope, and the share a wide fit (1.5 decades below the
+    # last gate, skin-effect prior) gives to them. An operator may instead state a
+    # physical lower bound on the rates.
     edge = 1/data.center_s[-1]
     known = d.get("slowest_rate_rad_s")
     if known is not None and not (np.isfinite(known) and known > 0):
         raise ValueError("slowest_rate_rad_s must be positive")
-    slow_decades = 1.5 if known is None else float(np.clip(np.log10(edge/known), 0.0, 1.5))
-    draws = relaxation_draws(data.center_s, data.edges_s, out["tensors"], out["component_std"],
-                             slow_decades=slow_decades, n=bootstrap, **chain)
-    # Two checks on the measured gates, not on the point fit, whose grid stops at
-    # 1/t_last and would certify itself: the late slope, and the share of slow terms in
-    # the wide fit (the finite pulse suppresses them in the gates themselves).
+    reach = 1.5 if known is None else float(np.clip(np.log10(edge/known), 0.0, 1.5))
+
+    def make_draws(decades):
+        return relaxation_draws(data.center_s, data.edges_s, out["tensors"], out["component_std"],
+                                slow_decades=decades, n=bootstrap, **chain)
+    draws = make_draws(reach)
     raw = np.trace(out["tensors"], axis1=1, axis2=2)/3
     raw_std = np.sqrt(np.sum(out["component_std"][:, :3]**2, axis=1))/3
     steep, late = decay_complete(data.center_s, raw, sigma=raw_std)
     amount = np.trace(draws[1], axis1=2, axis2=3)
     share = amount[:, draws[0] < .999*edge].sum(1)/np.maximum(amount.sum(1), 1e-300)
     late["slow_share"], late["slow_share_std"] = float(share.mean()), float(share.std(ddof=1))
-    done = bool(steep and share.mean()+share.std(ddof=1) <= MAX_SLOW_SHARE)
-    slow_rate = edge/3 if known is None else min(known, edge)
-    slow_max = 0.0 if known is not None and known >= edge else slow_limit(data.center_s, raw, raw_std, slow_rate, zeta=model.zeta, edges=data.edges_s,
+    if known is not None and known >= edge:
+        done, slow_rate = True, float(known)
+    else:
+        done = bool(steep and share.mean()+share.std(ddof=1) <= MAX_SLOW_SHARE)
+        slow_rate = edge/2 if known is None else float(known)
+    if done and known is None:
+        # Statistical spread under the stated assumption; the bound below covers the rest.
+        draws = make_draws(np.log10(2))
+    slow_max = slow_limit(data.center_s, raw, raw_std, edge/3, zeta=model.zeta, edges=data.edges_s,
                           weight=lambda z: factor(z)*(rx_pole_factor(z, rx_pole, d.get("rx_order", 2)) if rx_pole else 1))
     copies = np.array([pack(replace(model, zeta=draws[0], C=c).td(data.center_s)) for c in draws[1]])
     std = np.maximum(np.sqrt(copies.var(0, ddof=1)+(copies.mean(0)-pack(step))**2), 1e-30)
@@ -508,7 +517,7 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
                                            "chi2_per_row": model.diagnostics["chi2_per_row"],
                                            "ok": _model_ok(model.diagnostics)},
                             "decay_complete": done, "step_response_identifiable": done, "late_decay": late, "time_zero_std_s": t0_std,
-                            "slow_limit_m3": slow_max, "slow_limit_rate_rad_s": slow_rate,
+                            "slow_limit_m3": slow_max, "slow_limit_rate_rad_s": edge/3,
                             "assumption": f"no relaxation slower than {slow_rate:.4g} rad/s"
                                           + ("" if known is None else " (stated by the operator)"),
                             "ridge": model.diagnostics["ridge"], "chi2_per_row": model.diagnostics["chi2_per_row"],
@@ -649,17 +658,25 @@ def converted_std(result, ax, *, domain):
                 return None
             rows.append(pack(replace(result.model, zeta=z, C=c, C0=result.dc_limit-c.sum(0)).fd(2*np.pi*ax)))
     d = np.asarray(rows)
-    extra = 0.0
-    limit = result.quality.get("slow_limit_m3")
-    if result.domain == "td" and domain == "fd" and limit is not None:
-        # A slow term the gates cannot exclude shifts the isotropic part of the spectrum.
-        x = 1j*2*np.pi*ax/result.quality["slow_limit_rate_rad_s"]
-        extra = np.zeros((len(ax), 6))
-        extra[:, :3] = (limit/2*np.abs(x/(1+x)))[:, None]
-    off = extra**2 if point is None else np.abs(d.mean(0)-point)**2+extra**2
+    off = 0.0 if point is None else np.abs(d.mean(0)-point)**2
     if np.iscomplexobj(d):
         return np.sqrt((d.real.var(0, ddof=1)+d.imag.var(0, ddof=1)+off)/2)
     return np.sqrt(d.var(0, ddof=1)+off)
+
+
+def slow_shift_bound(result, frequency_hz):
+    """Two-sigma bound, per frequency, on the shift of each diagonal component that one
+    relaxation three times slower than the last gate could cause without being seen.
+
+    This is not part of `component_std`: it is what the stated assumption protects from.
+    Slower terms could shift the real part by more.
+    """
+    f = axis(frequency_hz, "frequency")
+    limit = result.quality.get("slow_limit_m3")
+    if result.domain != "td" or limit is None:
+        return None
+    x = 1j*2*np.pi*f/result.quality["slow_limit_rate_rad_s"]
+    return limit*np.abs(x/(1+x))
 
 
 def compare(measured, reference, *, domain, points=24, align="none", threshold=.01):

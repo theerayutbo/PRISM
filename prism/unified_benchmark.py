@@ -158,6 +158,7 @@ SCENARIOS = {
     "pulse_width_100us": {"pulse_width_s": 100e-6, "only": "TD-MPT"},
     "pulse_width_400us": {"pulse_width_s": 400e-6, "only": "TD-MPT"},
     "pulse_width_uncorrected": {"uncorrected": True, "only": "TD-MPT"},
+    "td_known_slowest_rate": {"slowest_rate": 5e3, "only": "TD-MPT"},
     "td_unmodelled_rx_coil": {"bench": {"td_rx_coil": True}, "only": "TD-MPT"},
     "rank_deficient_line_scan": {"poses": "line", "expect": "refusal"},
 }
@@ -198,6 +199,8 @@ def run_case(method, obj, scenario, *, seed=0, n_poses=14, amplitude=1.0):
     else:
         # The inverse takes the pulse from the recorded current channel.
         d = dict(ex.design, current="measured", rx_pole_hz=cfg.get("calibrate_as", bench.front.rx_bandwidth_hz))
+        if "slowest_rate" in cfg:
+            d["slowest_rate_rad_s"] = cfg["slowest_rate"]
         if cfg.get("uncorrected"):
             # What a user gets by treating the pulse as an ideal step-off.
             d["current"] = pulse_current(5e-3, 1.25*amplitude)
@@ -400,7 +403,7 @@ def run(*, quick=False, fem_root=None, progress=lambda m: print(m, flush=True)):
     if quick:
         objs = {k: v for k, v in objs.items() if k in {"synthetic_anisotropic", "slow_copper_sphere"}}
     scen = ["baseline", "matched_model", "noise_x10", "phase_error_2deg", "unknown_position", "pulse_width_uncorrected",
-            "rank_deficient_line_scan"] if quick else list(SCENARIOS)
+            "td_known_slowest_rate", "rank_deficient_line_scan"] if quick else list(SCENARIOS)
     t0 = time.time()
     table = {}
     for oname, obj in objs.items():

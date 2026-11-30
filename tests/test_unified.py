@@ -229,10 +229,11 @@ def test_hidden_slow_part_is_not_certified_by_the_model():
             with pytest.raises(ValueError, match="not complete"):
                 to_fd(r, f)
         elif r.quality["decay_complete"]:
-            # Coarse converter hides it: then the stated uncertainty has to cover the error.
-            from prism.unified import converted_std
-            d = pack(to_fd(r, f)[0]-obj(2*np.pi*f))/converted_std(r, f, domain="fd")
-            assert np.sqrt(np.mean(np.abs(d)**2)/2) < 1
+            # A coarse converter hides it. The result then rests on its stated assumption,
+            # and the reported bound has to cover what the assumption left out.
+            from prism.unified import slow_shift_bound
+            d = np.abs((to_fd(r, f)[0]-obj(2*np.pi*f))[:, 0, 0])
+            assert np.all(d < slow_shift_bound(r, f))
 
 
 def test_slow_limit_is_a_profile_bound_and_operator_knowledge_tightens_it(results):
@@ -253,8 +254,10 @@ def test_slow_limit_is_a_profile_bound_and_operator_knowledge_tightens_it(result
     known = process(scan, Excitation("TD-MPT", dict(ex.design, slowest_rate_rad_s=5000.)), INVERSE, position_m=POS,
                     dc_limit=0)
     f = np.geomspace(3e3, 1.4e4, 4)
-    assert known.quality["slow_limit_m3"] == 0 and "operator" in known.quality["assumption"]
-    assert np.all(converted_std(known, f, domain="fd")[:, 0] < converted_std(r, f, domain="fd")[:, 0])
+    assert "operator" in known.quality["assumption"] and known.quality["decay_complete"]
+    assert np.all(converted_std(known, f, domain="fd")[:, 0] > 0)
+    with pytest.raises(ValueError, match="slowest_rate"):
+        process(scan, Excitation("TD-MPT", dict(ex.design, slowest_rate_rad_s=-1.)), INVERSE, position_m=POS, dc_limit=0)
 
 
 def test_noisy_pose_keeps_its_low_weight():

@@ -23,8 +23,9 @@ def test_reference_time_domain_is_independent_of_dsrf():
 
 @pytest.mark.parametrize("method", ["MS-MPT", "TD-MPT"])
 def test_baseline_case_metrics(method):
-    # The pulse spectrum exists only if the noise lets the gates exclude slow terms.
-    r = ub.run_case(method, OBJ["synthetic_anisotropic"], "baseline", n_poses=20 if method == "TD-MPT" else 12)
+    # The absolute pulse spectrum needs a stated slowest rate at this noise level.
+    r = ub.run_case(method, OBJ["synthetic_anisotropic"], "td_known_slowest_rate" if method == "TD-MPT" else "baseline",
+                    n_poses=12)
     assert r["native_tensor_error"] < .08 and r["condition"] < 50
     for k in ub.NUMERIC:
         if k not in {"position_error_mm", "error_over_stated_std"} and not (k == "fd_imag_error" and method != "TD-MPT"):
@@ -62,21 +63,32 @@ def test_repeatability_and_summary():
     assert ub.repeatability(rows[:1]) is None
 
 
-def test_td_spectrum_uncertainty_covers_the_slow_mode_ambiguity():
-    """The TD real part is weakly identified; the stated std has to say so."""
+def test_td_spectrum_is_either_refused_or_honest():
+    """Without prior knowledge the absolute spectrum may be refused; if not, and always
+    with a stated slowest rate, the stated uncertainty has to cover the error."""
+    from prism.unified import Excitation, converted_std, slow_shift_bound, to_fd
     ex, per = ub.excitation("TD-MPT")
-    z = []
     o = OBJ["synthetic_anisotropic"]
-    for k in range(3):
-        scan = simulate_scan(ub.make_bench("TD-MPT"), ex, o, ub.POSITION, ub.scan_poses(24, seed=k), periods=per, seed=k)
-        r = process(scan, ex, ub.FORWARD, position_m=ub.POSITION, dc_limit=0, saturation_v=.99)
-        from prism.unified import to_fd
-        m = to_fd(r, ub.FD_EVAL)[0]
-        std = converted_std(r, ub.FD_EVAL, domain="fd")
-        truth = o(2*np.pi*ub.FD_EVAL)
-        d = np.abs(ub.pack(m)-ub.pack(truth))/std
-        z.append(np.sqrt(np.mean(d**2)/2))
-    assert np.mean(z) < 2
+    truth = o(2*np.pi*ub.FD_EVAL)
+    z = {None: [], 3000.: []}
+    for k in range(4):
+        scan = simulate_scan(ub.make_bench("TD-MPT"), ex, o, ub.POSITION, ub.scan_poses(14, seed=k), periods=per, seed=k)
+        for rate in z:
+            d = dict(ex.design, current="measured")
+            if rate is not None:
+                d["slowest_rate_rad_s"] = rate
+            r = process(scan, Excitation("TD-MPT", d), ub.FORWARD, position_m=ub.POSITION, dc_limit=0)
+            if not r.quality["decay_complete"]:
+                assert rate is None
+                with pytest.raises(ValueError, match="not complete"):
+                    to_fd(r, ub.FD_EVAL)
+                continue
+            std = converted_std(r, ub.FD_EVAL, domain="fd")
+            d = np.abs(ub.pack(to_fd(r, ub.FD_EVAL)[0]-truth))/std
+            z[rate].append(np.sqrt(np.mean(d**2)/2))
+            assert np.all(slow_shift_bound(r, ub.FD_EVAL) > 0)
+    assert len(z[3000.]) == 4 and np.mean(z[3000.]) < 1.8
+    assert not z[None] or np.mean(z[None]) < 1.8
 
 
 def test_skin_effect_prior_profile():

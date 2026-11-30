@@ -155,7 +155,7 @@ def test_invalid_gate_settings():
 
 @pytest.mark.parametrize("waveform", ["multisine", "pulse"])
 def test_session_reaches_sufficiency_and_fills_every_panel(waveform):
-    s = UnifiedSession(waveform=waveform)
+    s = UnifiedSession(waveform=waveform, slowest_rate_rad_s=3000.)
     first = s.snapshot()
     assert first["sufficiency"] is None and first["recommendation"]["advisory_only"]
     while s.step():
@@ -243,6 +243,14 @@ def test_failed_reconstruction_is_not_sufficient(monkeypatch):
     while s.step():
         pass
     assert s.decision["action"] != "STOP_SUFFICIENT"
+
+
+def test_pulse_view_states_its_assumption_and_the_hidden_shift():
+    s = UnifiedSession(waveform="pulse", slowest_rate_rad_s=3000., max_poses=9)
+    while s.step():
+        pass
+    p = s.snapshot()["panels"]
+    assert "stated by the operator" in p["result"]["assumption"] and p["mpt"]["slow_shift_bound_pct"] > 0
 
 
 def test_incomplete_decay_is_reviewed_not_green():

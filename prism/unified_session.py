@@ -4,6 +4,7 @@ One pose per step: choose waveform and pose, simulate raw records, reconstruct, 
 sufficiency, recommend what to do next. No hardware, camera or network access. The
 producer owns the stop decision; a browser only displays it.
 """
+from dataclasses import replace
 import json
 from pathlib import Path
 import threading
@@ -16,7 +17,7 @@ from .simulate import scan_poses
 from .sufficiency import SufficiencyGate, direction_coverage
 from .fd_inversion import STRICT_POSE
 from .unified import (MPTResult, _fd_rows, _plain, converted_std, from_reference, ideal_calibration, process,
-                      record_evidence, simulate_scan, to_fd, to_td)
+                      record_evidence, simulate_scan, slow_shift_bound, to_fd, to_td)
 from .unified_benchmark import (EXCITED, INVERSE, PAIR, POSITION, excitation, make_bench, objects,
                                 sphere_truth)
 from .waveform_model import Candidate, Constraints, Scene, entry_from_spectrum
@@ -60,7 +61,7 @@ class UnifiedSession:
     """Deterministic for a given seed and sequence of selections."""
 
     def __init__(self, *, waveform="auto", object_name="synthetic_anisotropic", seed=0, max_poses=30,
-                 reference=True, fem_root=None):
+                 reference=True, fem_root=None, slowest_rate_rad_s=None):
         if waveform not in SELECTIONS:
             raise ValueError("unknown waveform selection")
         objs = objects(fem_root)
@@ -68,6 +69,7 @@ class UnifiedSession:
             raise ValueError("unknown synthetic object")
         self.selection, self.object_name, self.seed, self.max_poses = waveform, object_name, seed, max_poses
         self.obj = objs[object_name]
+        self.slowest_rate_rad_s = slowest_rate_rad_s
         self.pool = scan_poses(60, seed=seed+1)
         self.order = list(range(60))
         zeta, lib = demo_library()
@@ -118,6 +120,8 @@ class UnifiedSession:
         method = WAVEFORMS[kind]
         ex, periods = excitation(method)
         bench = make_bench(method)
+        if method == "TD-MPT" and self.slowest_rate_rad_s is not None:
+            ex = replace(ex, design=dict(ex.design, slowest_rate_rad_s=self.slowest_rate_rad_s))
         pose = self.pool[rec["pose_index"]]
         scan = simulate_scan(bench, ex, self.obj, POSITION, pose[None], periods=periods,
                              seed=self.seed*1000+len(self.log))
@@ -178,7 +182,7 @@ class UnifiedSession:
                       and self._result.quality.get("decay_complete") is not True)
         if self._gate_state["sufficient"] and unresolved:
             # More poses cannot help: the gates end before the object has decayed.
-            self.decision = {"action": "REVIEW", "reason": "decay_incomplete_use_longer_gates_or_another_waveform"}
+            self.decision = {"action": "REVIEW", "reason": "decay_incomplete_lengthen_gates_state_slowest_rate_or_change_waveform"}
         elif self._gate_state["sufficient"] and self._result is not None:
             self.decision = {"action": "STOP_SUFFICIENT", "reason": "all_sufficiency_criteria_passed"}
         elif self._gate_state["sufficient"]:
@@ -267,6 +271,9 @@ class UnifiedSession:
                           "points_re": (principal(r.tensors).real*1e6).T.tolist() if r.domain == "fd" else [],
                           "points_im": (principal(r.tensors).imag*1e6).T.tolist() if r.domain == "fd" else [],
                           "common_frame_supported": rep["common_frame_supported"]}
+            bound = slow_shift_bound(r, f)
+            if bound is not None:
+                out["mpt"]["slow_shift_bound_pct"] = float(100*np.max(bound)/np.max(np.abs(lam)))
             if self.reference is not None:
                 g, _ = to_fd(self.reference, f)
                 q = principal(g)
