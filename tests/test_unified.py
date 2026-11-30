@@ -8,6 +8,7 @@ from scipy.spatial.transform import Rotation
 from prism import stepped_sine
 from prism.analytic import sphere_relaxations, sphere_spectrum
 from prism.chirp import ChirpDesign
+from prism.conventions import pack
 from prism.fem_reference import FEMSweep, interpolator, scale_sweep, upstream_validation_sweeps
 from prism.multisine import design, frequency_targets
 from prism.pulse import rect_factor
@@ -203,9 +204,75 @@ def test_slow_object_absolute_td_spectrum_is_refused_but_imaginary_part_is_right
     f = np.geomspace(3e3, 1.4e4, 6)
     with pytest.raises(ValueError, match="not complete"):
         to_fd(r, f)
-    im, ok = imaginary_from_decay(r, f)
+    im, std, ok = imaginary_from_decay(r, f)
+    assert std.shape == (6, 6) and np.all(std > 0)
     ref = sphere_spectrum(2*np.pi*f, .014, 5.8e7)
     assert ok.all() and np.max(abs(im[:, 0, 0]-ref.imag)/abs(ref)) < .05
+
+
+def test_hidden_slow_part_is_not_certified_by_the_model():
+    """Thin fast shell plus a slow core: the fitted grid looks steep, the gates do not."""
+    z0 = 1/25e-6
+
+    def obj(w):
+        shell = 5e-5*(-(1j*w/z0)/(1+1j*w/z0))
+        return (sphere_spectrum(w, .012, 5.8e7)+shell)[:, None, None]*np.eye(3)
+    ex = excitations()["TD-MPT"]
+    f = np.geomspace(3e3, 1.4e4, 4)
+    for gain in (10., 2.):
+        b = Bench(FORWARD, Front(noise_v_per_rthz=5e-9, rx_gain=gain, current_noise_a=1e-6), None, (3e-6,))
+        scan = simulate_scan(b, ex, obj, POS, POSES, periods=32, seed=2)
+        r = process(scan, ex, FORWARD, position_m=POS, dc_limit=0)
+        if gain == 10.:
+            # Clean gates show the slow core: refused.
+            assert r.quality["decay_complete"] is False and r.quality["late_decay"]["slow_share"] > .5
+            with pytest.raises(ValueError, match="not complete"):
+                to_fd(r, f)
+        elif r.quality["decay_complete"]:
+            # Coarse converter hides it: then the stated uncertainty has to cover the error.
+            from prism.unified import converted_std
+            d = pack(to_fd(r, f)[0]-obj(2*np.pi*f))/converted_std(r, f, domain="fd")
+            assert np.sqrt(np.mean(np.abs(d)**2)/2) < 1
+
+
+def test_slow_limit_is_a_profile_bound_and_operator_knowledge_tightens_it(results):
+    from prism.dsrf import slow_limit
+    from prism.unified import converted_std
+    t = np.geomspace(1e-5, 5e-4, 20)
+    z, c, _ = sphere_relaxations(.006, 3e7, 1., 400)
+    y = (c*z*np.exp(-t[:, None]*z)).sum(1)
+    s = np.full(20, 1e-4*y.max())
+    a, b = (slow_limit(t, y, s, r) for r in (2000/3, 2000/30))
+    assert 0 < a < b                                   # slower terms are harder to exclude
+    assert slow_limit(t, y, s*10, 2000/3) > a
+    r = results["TD-MPT"]
+    assert "no relaxation slower" in r.quality["assumption"] and r.quality["slow_limit_m3"] > 0
+    ex = excitations()["TD-MPT"]
+    b = Bench(FORWARD, Front(noise_v_per_rthz=5e-9, rx_gain=20.), None, (3e-6,))
+    scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=32, seed=3)
+    known = process(scan, Excitation("TD-MPT", dict(ex.design, slowest_rate_rad_s=5000.)), INVERSE, position_m=POS,
+                    dc_limit=0)
+    f = np.geomspace(3e3, 1.4e4, 4)
+    assert known.quality["slow_limit_m3"] == 0 and "operator" in known.quality["assumption"]
+    assert np.all(converted_std(known, f, domain="fd")[:, 0] < converted_std(r, f, domain="fd")[:, 0])
+
+
+def test_noisy_pose_keeps_its_low_weight():
+    from prism.fd_inversion import stack
+    rng = np.random.default_rng(0)
+    f = np.array([1e3, 2e3])
+    rows = [(f, np.ones((2, 1))+0j, np.full((2, 1), 1e-3*(30 if k == 4 else rng.uniform(.6, 1.4))), POSES[k])
+            for k in range(9)]
+    s = stack(rows).sigma_ohm[:, :, 0]
+    assert np.all(s[:, 4] == 30e-3) and np.all(s >= np.median([r[2][0, 0] for r in rows])-1e-15)
+
+
+def test_model_gate_refuses_small_residuals_that_noise_cannot_explain():
+    from prism.unified import _model_ok
+    for res, chi in ((.0218, 36000.), (.0148, 1881.), (.03, None)):
+        assert not _model_ok({"relative_residual": res, "chi2_per_row": chi})
+    for res, chi in ((.005, 500.), (.3, 1.2)):
+        assert _model_ok({"relative_residual": res, "chi2_per_row": chi})
 
 
 def test_slow_object_fd_to_td_is_accurate_with_a_dc_limit():
@@ -278,6 +345,37 @@ def test_tampered_relaxation_model_is_rejected(results, path, value):
         MPTResult.from_json(data)
 
 
+@pytest.mark.parametrize("factor", [.4, 2.0, 2.5, 1e6])
+@pytest.mark.parametrize("drop_c0", [False, True])
+def test_scaled_relaxation_model_is_rejected(results, factor, drop_c0):
+    for m in ("MS-MPT", "TD-MPT"):
+        data = json.loads(dumps(results[m]))
+        data["dsrf"]["C_m3"] = (factor*np.array(data["dsrf"]["C_m3"])).tolist()
+        data["dsrf"]["C0_m3"] = None if drop_c0 else (factor*np.array(data["dsrf"]["C0_m3"])).tolist()
+        with pytest.raises(ValueError, match="contradicts"):
+            MPTResult.from_json(data)
+
+
+def test_flags_in_a_file_do_not_unlock_conversion(results):
+    data = json.loads(dumps(results["TD-MPT"]))
+    data["quality"]["relaxation"] = {"ok": True}
+    data["quality"]["signal_evidence"] = []
+    back = MPTResult.from_json(data)
+    assert back.quality["relaxation"]["recomputed"] and back.quality["signal_evidence_missing"]
+    slow = run("TD-MPT", obj=isotropic(lambda w: sphere_spectrum(w, .014, 5.8e7)))
+    forged = json.loads(dumps(slow))
+    forged["quality"]["decay_complete"] = True
+    assert MPTResult.from_json(forged).quality["decay_complete"] is False
+    for change in ({"component_std": np.zeros_like(results["TD-MPT"].component_std).tolist()}, {"frame_id": 7}):
+        with pytest.raises(ValueError):
+            MPTResult.from_json({**json.loads(dumps(results["TD-MPT"])), **change})
+    data = json.loads(dumps(results["TD-MPT"]))
+    data["draws"]["C_m3"] = [data["dsrf"]["C_m3"][:len(data["draws"]["zeta_rad_s"])]]*4
+    data["draws"]["zeta_rad_s"] = data["dsrf"]["zeta_rad_s"][:len(data["draws"]["C_m3"][0])]
+    with pytest.raises(ValueError, match="spread"):
+        MPTResult.from_json(data)
+
+
 def test_loaded_records_are_never_qualified_references_and_keep_uncertainty(results):
     from prism.unified import converted_std
     r = results["MS-MPT"]
@@ -315,8 +413,11 @@ def test_air_after_needs_an_explicit_budget_and_drift_is_enforced():
     kw = dict(position_m=POS, calibration=cal, dc_limit=0, bootstrap=2)
     with pytest.raises(ValueError, match="max_air_drift"):
         process(drifted, ex, INVERSE, **kw)
-    with pytest.raises(ValueError, match="drift"):
-        process(drifted, ex, INVERSE, max_air_drift=1e-6, **kw)
+    for limit in (1e-6, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="drift"):
+            process(drifted, ex, INVERSE, max_air_drift=limit, **kw)
+    with pytest.raises(ValueError, match="tolerance"):
+        process(scan, ex, INVERSE, background_tolerance=(float("nan"), 1.), **kw)
 
 
 def test_quantisation_is_part_of_the_stated_uncertainty():

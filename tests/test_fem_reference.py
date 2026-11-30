@@ -26,6 +26,21 @@ def test_reader_conjugates_and_rejects_wrong_phasor(tmp_path):
         read_sweep(tmp_path/"a", case_id="synthetic", native_phasor="exp(+jwt)")
 
 
+def test_wrong_units_lossless_and_bad_n0_are_refused(tmp_path):
+    w = np.logspace(2, 6, 20)
+    m = sphere_spectrum(w, .004, 35e6)[:, None, None]*np.eye(3)
+    write(tmp_path/"mm", w, m.conj()*1e9)
+    with pytest.raises(ValueError, match="units"):
+        read_sweep(tmp_path/"mm", case_id="x", parameters={"alpha_m": .004})
+    write(tmp_path/"re", w, m.real+0j)
+    with pytest.raises(ValueError, match="loss"):
+        read_sweep(tmp_path/"re", case_id="x")
+    for k, n0 in enumerate((np.full((3, 3), np.nan), np.eye(3)*5, np.triu(np.ones((3, 3)))*1e-8)):
+        write(tmp_path/f"n{k}", w, m.conj(), n0)
+        with pytest.raises(ValueError):
+            read_sweep(tmp_path/f"n{k}", case_id="x")
+
+
 def test_scaling_matches_direct_evaluation(tmp_path):
     w = np.logspace(2, 6, 20)
     m = sphere_spectrum(w, .004, 35e6)[:, None, None]*np.eye(3)

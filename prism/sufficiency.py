@@ -13,7 +13,7 @@ from .fd_inversion import scaled_observations
 from .physics_validator import quality
 
 CRITERIA = {
-    "poses": "at least min_poses distinct poses (repeats of a pose count once)",
+    "poses": "at least min_poses distinct poses (poses whose fields differ by less than min_separation count once)",
     "rank": "design matrix has rank 6",
     "condition": "noise-weighted condition number within max_condition at every axis point",
     "residual": "normalised fit residual within max_residual at every axis point",
@@ -22,7 +22,7 @@ CRITERIA = {
     "stability": "tensor change within max_relative_change at every axis point, for stable_checks consecutive "
                  "updates with new poses while every other criterion holds",
     "coverage": "field-direction coverage at least min_coverage",
-    "signal": "no unresolved signal warning and no repeated observation",
+    "signal": "no signal warning among the failure types this method can see, and no repeated observation",
 }
 
 
@@ -41,6 +41,7 @@ class SufficiencyGate:
     min_coverage: float = 0.35
     holdout_every: int = 4
     min_axis_points: int = 3
+    min_separation: float = 0.03
     _previous: np.ndarray | None = field(default=None, repr=False)
     _streak: int = 0
     _count: int = 0
@@ -51,13 +52,13 @@ class SufficiencyGate:
         for v in (self.max_condition, self.max_residual, self.max_relative_noise, self.max_relative_change):
             if not np.isfinite(v) or v <= 0:
                 raise ValueError("positive thresholds required")
-        if not 0 <= self.min_coverage <= 1:
-            raise ValueError("coverage must be within 0 to 1")
+        if not 0 <= self.min_coverage <= 1 or not 0 < self.min_separation < 1:
+            raise ValueError("coverage and separation must be within 0 to 1")
 
     def reset(self):
         self._previous, self._streak, self._count = None, 0, 0
 
-    def evaluate(self, observations, sigma, design, channels, *, warnings=()):
+    def evaluate(self, observations, sigma, design, channels, *, warnings=(), untested=()):
         """observations, sigma: (A, P*C) calibrated y = design @ m, real or complex."""
         y, s = np.asarray(observations), np.asarray(sigma, float)
         a = np.asarray(design, float)
@@ -70,12 +71,12 @@ class SufficiencyGate:
         if not (np.isfinite(y).all() and np.isfinite(a).all() and np.all(np.isfinite(s) & (s > 0))):
             raise ValueError("finite data and positive sigma required")
         total = len(a)//channels
-        group, repeated = _distinct_poses(a, y, channels)
+        group, repeated = _distinct_poses(a, y, s, channels, self.min_separation)
         poses = int(group.max())+1 if total else 0
         warnings = sorted(set(warnings) | ({"repeated_observation"} if repeated else set()))
         out = {k: {"pass": False, "value": None, "limit": None, "meaning": v} for k, v in CRITERIA.items()}
         out["poses"].update(value=poses, limit=self.min_poses, supplied=total)
-        out["signal"].update(value=warnings, limit=[])
+        out["signal"].update(value=warnings, limit=[], untested=sorted(set(untested)))
         out["signal"]["pass"] = not warnings
         cov = direction_coverage(a)
         out["coverage"].update(value=cov, limit=self.min_coverage)
@@ -149,28 +150,39 @@ class SufficiencyGate:
                 "meaning": "numerical sufficiency of the measurement; not a probability of correct material",
                 "probability_of_correct_material": None, "physical_accuracy_validated": False}
 
-    def evaluate_spectrum(self, spectrum, probe, position_m, *, warnings=()):
+    def evaluate_spectrum(self, spectrum, probe, position_m, *, warnings=(), untested=()):
         y, s = scaled_observations(spectrum)
-        return self.evaluate(y, s, probe.design(position_m, spectrum.poses), spectrum.z_ohm.shape[2], warnings=warnings)
+        return self.evaluate(y, s, probe.design(position_m, spectrum.poses), spectrum.z_ohm.shape[2], warnings=warnings,
+                             untested=untested)
 
 
-def _distinct_poses(design, observations, channels):
-    """Group index per pose (equal field geometry shares a group) and a repeat flag.
+def _distinct_poses(design, observations, sigma, channels, separation):
+    """Group index per pose and a repeated-data flag.
 
-    The flag is set when two poses carry exactly the same observation, which a real
-    noisy measurement cannot produce.
+    Two poses belong to one group when their field products differ by less than
+    `separation` relative to the larger one, so tracker jitter at a parked probe does not
+    create poses. The flag is set when two poses of a group agree far better than their
+    noise allows, which independent measurements do not.
     """
     total = len(design)//channels
     blocks = design.reshape(total, -1)
-    scale = np.max(np.abs(blocks)) if total else 1.0
-    keys = np.round(blocks/scale*1e9).astype(np.int64)
+    size = np.linalg.norm(blocks, axis=1)
+    data = np.swapaxes((observations/sigma).reshape(len(observations), total, channels), 0, 1).reshape(total, -1)
     group = np.empty(total, int)
-    seen = {}
+    leaders, repeated = [], False
     for k in range(total):
-        group[k] = seen.setdefault(keys[k].tobytes(), len(seen))
-    data = np.swapaxes(observations.reshape(len(observations), total, channels), 0, 1).reshape(total, -1)
-    repeated = len({d.tobytes() for d in np.ascontiguousarray(data)}) < total
-    return group, bool(repeated)
+        group[k] = len(leaders)
+        for g, lead in enumerate(leaders):
+            if np.linalg.norm(blocks[k]-blocks[lead]) <= separation*max(size[k], size[lead]):
+                group[k] = g
+                break
+        else:
+            leaders.append(k)
+        for j in np.flatnonzero(group[:k] == group[k]):
+            # Scatter expected from independent noise is sqrt(2) per real component.
+            if np.sqrt(np.mean(np.abs(data[k]-data[j])**2)) < 0.05:
+                repeated = True
+    return group, repeated
 
 
 def direction_coverage(design):

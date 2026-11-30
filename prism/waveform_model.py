@@ -281,6 +281,8 @@ def predict(scene, cand):
             dec = min(dec, 65536)
             fst = c.clock_hz/dec
             ns = min(n, int(np.ceil(fst/f*8/64)*64))
+            if "samples" in p:                      # fixed record, as a concrete plan uses
+                fst, ns = fs, int(p["samples"])
             cyc = max(1, round(f*ns/fst))
             f_act = cyc*fst/ns
             w = 2*np.pi*f_act

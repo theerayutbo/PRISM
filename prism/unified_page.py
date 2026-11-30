@@ -116,14 +116,14 @@ function map(d){const host=el('map');host.replaceChildren();const s=mk('svg',{vi
   el('maplegend').textContent=(d.coverage?`Direction coverage ${num(d.coverage.direction)} · ${d.poses} poses · span ${d.coverage.span_mm.map(v=>Math.round(v)).join(' × ')} mm. `:'')+'Dot: accepted. Cross: recommended. Square: object. Rings 15 mm.'}
 const LABEL={poses:'Poses',rank:'Rank',condition:'Condition',residual:'Fit residual',holdout:'Holdout residual',uncertainty:'Uncertainty',stability:'Stability',coverage:'Coverage',signal:'Signal warnings'};
 function row(dl,k,v){const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;dl.append(a,b)}
-function render(d){const q=d.sufficiency,ok=!!(q&&q.sufficient&&d.decision.action==='STOP_SUFFICIENT'),bad=['STOP_ERROR','REVIEW'].includes(d.decision.action);
+function render(d){const q=d.sufficiency,real=d.mode==='mock'&&d.synthetic_only===true,ok=!!(real&&q&&q.sufficient&&d.decision.action==='STOP_SUFFICIENT'),bad=['STOP_ERROR','REVIEW'].includes(d.decision.action);
   el('lamp').className='lamp'+(ok?' ok':bad?' bad':'');
   el('status').textContent=ok?'Sufficient: criteria met':bad?(d.decision.action==='REVIEW'?'Review before continuing':'Session error'):d.decision.action==='STOP_BUDGET'?'Stopped: budget used, criteria not met':'Keep measuring';
-  el('mode').textContent=d.mode==='mock'&&d.synthetic_only===true?'SYNTHETIC SESSION':'UNKNOWN SOURCE';
+  el('mode').textContent=real?'SYNTHETIC SESSION':'UNKNOWN SOURCE, NOT ACCEPTED';
   el('why').textContent=d.decision.action==='STOP_ERROR'?'Session error: '+d.decision.reason+'. Panels show the last complete state.':d.decision.action==='REVIEW'?'Reason: '+d.decision.reason.replaceAll('_',' ')+'.':q?`${q.passed} of ${q.total} criteria met. ${d.object} (${d.object_source}). ${d.method||''}`:'Collecting the first pose';
   const u=el('crit');u.replaceChildren();if(q)for(const k in q.criteria){const c=q.criteria[k],l=document.createElement('li');l.className=c.pass?'pass':'fail';l.title=c.meaning;
     const a=document.createElement('span');const m=document.createElement('span');m.className='mark';m.textContent=c.pass?'✓':'•';a.append(m,LABEL[k]);
-    const b=document.createElement('span');const val=Array.isArray(c.value)?(c.value.length?c.value.join(', '):'none'):k==='stability'?`${num(c.value)} (${c.streak??0}/${c.required??'–'})`:num(c.value);
+    const b=document.createElement('span');const val=Array.isArray(c.value)?(c.value.length?c.value.join(', '):'none seen'+(c.untested&&c.untested.length?'; cannot test: '+c.untested.join(', '):'')):k==='stability'?`${num(c.value)} (${c.streak??0}/${c.required??'–'})`:num(c.value);
     b.textContent=val+(Array.isArray(c.limit)||c.limit==null?'':' / '+num(c.limit));l.append(a,b);u.append(l)}
   const sg=el('seg');if(sg.children.length===1)for(const w of d.selections){const b=document.createElement('button');b.type='button';b.textContent=w[0].toUpperCase()+w.slice(1);b.dataset.w=w;b.onclick=()=>fetch('/unified/select?waveform='+w,{method:'POST',headers:{'X-PRISM':'1'}}).then(tick);sg.append(b)}
   for(const b of sg.querySelectorAll('button'))b.setAttribute('aria-pressed',b.dataset.w===d.selection);
@@ -136,12 +136,12 @@ function render(d){const q=d.sufficiency,ok=!!(q&&q.sufficient&&d.decision.actio
   chart('rx',{title:'RX voltage',series:P.rx?[{name:'RX voltage',x:P.rx.t,y:P.rx.y,color:C[0]}]:[],xlabel:'time (ms)',ylabel:'µV',xunit:'ms',yunit:'µV'});
   const S=P.spectrum,sp=(id,key,unit)=>chart(id,{title:key,series:S?[{name:unit,x:S.x,y:S[key],color:C[0]}]:[],xlog:1,ylog:1,stems:S&&S.lines,floor:1e-4,xlabel:'frequency (Hz)',ylabel:unit,xunit:'Hz',yunit:unit});
   sp('specI','current_a','A');sp('specV','rx_v','V');
-  const M=P.mpt,F=P.reference;el('mptnote').textContent=P.mpt_refused?'Not shown: '+P.mpt_refused:M?(F?`${F.label}, dashed. Median difference ${num(100*F.median_relative_error)} %`:'')+(M.common_frame_supported?'':' Axes rotate with frequency.'):'';
+  const M=P.mpt,F=P.reference;el('mptnote').textContent=P.mpt_refused?'Not shown: '+P.mpt_refused:M?(F?`${F.label}, dashed. Median difference ${num(100*F.median_relative_error)} %`:'')+(M.common_frame_supported?'':' Axes rotate with frequency.')+(P.result.assumption?' Assumes '+P.result.assumption+'.':''):'';
   for(const[id,k]of[['re','re'],['im','im']])chart(id,{title:'MPT '+k,series:M?[...ser(M.x,M[k]).map(s=>({...s,band:M.std})),...(F?ser(M.x,F[k],{dash:1}).map((s,i)=>({...s,name:'Ref '+(i+1)})):[]),...(M.points_x.length?M['points_'+k].map((y,i)=>({name:'Point '+(i+1),x:M.points_x,y,color:C[i],dots:1})):[])]:[],xlog:1,xlabel:'frequency (Hz)',ylabel:'cm³',xunit:'Hz',yunit:'cm³'});
   const D=P.decay;el('decaynote').textContent=D?(D.measured?'Reconstructed from pulse gates, step-off equivalent':'Predicted from the measured spectrum, step-off equivalent'):'';
   chart('decay',{title:'Decay',series:D?ser(D.x,D.y):[],xlog:1,ylog:1,floor:1e-4,xlabel:'time after turn-off (µs)',ylabel:'cm³/s',xunit:'µs',yunit:'cm³/s'});
   const Z=P.dsrf;el('dsrfnote').textContent=Z?Z.note:'';chart('dsrf',{title:'DSRF',series:Z?[{name:'Amplitude',x:Z.zeta,y:Z.amplitude,color:C[0]}]:[],xlog:1,stems:1,zero:1,xlabel:'relaxation rate (rad/s)',ylabel:'cm³',xunit:'rad/s',yunit:'cm³'});
   const U=P.uncertainty;chart('unc',{title:'Uncertainty',series:U?[{name:'Relative std',x:U.x,y:U.relative_pct,color:C[0]}]:[],xlog:1,zero:1,xlabel:U&&U.axis==='us'?'time (µs)':'frequency (Hz)',ylabel:'%',xunit:U&&U.axis==='us'?'µs':'Hz',yunit:'%'})}
-let busy=false,last='';async function tick(){if(busy)return;busy=true;try{const r=await fetch('/unified/state',{cache:'no-store'});if(!r.ok)throw 0;const t=await r.text();if(t!==last){last=t;render(JSON.parse(t))}}catch(e){last='';el('lamp').className='lamp bad';el('status').textContent='Connection unavailable';el('why').textContent='The last result is no longer current.'}finally{busy=false}}
+let busy=false,last='';async function tick(){if(busy)return;busy=true;try{const r=await fetch('/unified/state',{cache:'no-store',signal:AbortSignal.timeout(4000)});if(!r.ok)throw 0;const t=await r.text();if(t!==last){last=t;render(JSON.parse(t))}}catch(e){last='';el('lamp').className='lamp bad';el('status').textContent='Connection unavailable';el('why').textContent='The last result is no longer current.'}finally{busy=false}}
 tick();setInterval(tick,700);
 </script></body></html>"""

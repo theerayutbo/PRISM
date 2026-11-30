@@ -23,7 +23,8 @@ def test_reference_time_domain_is_independent_of_dsrf():
 
 @pytest.mark.parametrize("method", ["MS-MPT", "TD-MPT"])
 def test_baseline_case_metrics(method):
-    r = ub.run_case(method, OBJ["synthetic_anisotropic"], "baseline", n_poses=12)
+    # The pulse spectrum exists only if the noise lets the gates exclude slow terms.
+    r = ub.run_case(method, OBJ["synthetic_anisotropic"], "baseline", n_poses=20 if method == "TD-MPT" else 12)
     assert r["native_tensor_error"] < .08 and r["condition"] < 50
     for k in ub.NUMERIC:
         if k not in {"position_error_mm", "error_over_stated_std"} and not (k == "fd_imag_error" and method != "TD-MPT"):
@@ -67,7 +68,7 @@ def test_td_spectrum_uncertainty_covers_the_slow_mode_ambiguity():
     z = []
     o = OBJ["synthetic_anisotropic"]
     for k in range(3):
-        scan = simulate_scan(ub.make_bench("TD-MPT"), ex, o, ub.POSITION, ub.scan_poses(12, seed=k), periods=per, seed=k)
+        scan = simulate_scan(ub.make_bench("TD-MPT"), ex, o, ub.POSITION, ub.scan_poses(24, seed=k), periods=per, seed=k)
         r = process(scan, ex, ub.FORWARD, position_m=ub.POSITION, dc_limit=0, saturation_v=.99)
         from prism.unified import to_fd
         m = to_fd(r, ub.FD_EVAL)[0]

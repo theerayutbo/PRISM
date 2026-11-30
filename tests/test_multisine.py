@@ -278,3 +278,15 @@ def test_spectrum_set_validation():
     with pytest.raises(ValueError):
         SpectrumSet(np.array([1., 2.]), np.zeros((2, 1, 1)), np.zeros((2, 1, 1)), np.eye(4)[None])
     assert FORWARD.channels == 1
+
+
+def test_gain_drift_and_dead_receiver_are_reported():
+    from prism.signal_evidence import receiver_health
+    b, d = bench(), small_design()
+    rec = acquire(b, d, scan_poses(1)[0], truth().fd, periods=10)
+    assert receiver_health(rec.rx_v, rec.current_a) == []
+    ramp = np.linspace(.95, 1.05, 10)[None, :, None]
+    assert receiver_health(rec.rx_v*ramp, rec.current_a) == ["gain_drift_rx0"]
+    # The same drift in both channels is a source change, not a receiver fault.
+    assert receiver_health(rec.rx_v*ramp, rec.current_a*ramp[0]) == []
+    assert receiver_health(rec.rx_v*0, rec.current_a) == ["receiver_dead_rx0"]

@@ -18,7 +18,7 @@ from . import chirp, multisine, signal_evidence, stepped_sine
 from .coil_models import ProbeGeometry
 from .conventions import COMPONENTS, PHASOR, axis, nrmse_percent, pack
 from .dsrf import (TensorDSRF, decay_complete, eigen_report, fit_common_frame_fd, fit_tensor_fd, rotate_frame,
-                   tensor_draws)
+                   slow_limit, tensor_draws)
 from .fd_inversion import STRICT_POSE, apply_calibration, invert_spectrum, pose_gap, stack, subtract
 from .fem_reference import FEMSweep
 from .simulate import Bench, bipolar_pulse_current
@@ -60,7 +60,7 @@ class MPTResult:
             s = np.asarray(self.component_std, float)
             if s.shape != (len(a), 6) or not np.all(np.isfinite(s) & (s >= 0)):
                 raise ValueError("component_std must be (N,6)")
-        if not self.frame_id:
+        if not isinstance(self.frame_id, str) or not self.frame_id:
             raise ValueError("frame required")
         if self.physical_accuracy_validated:
             raise ValueError("software cannot certify physical accuracy")
@@ -166,14 +166,53 @@ class MPTResult:
         if ev.shape != rep["eigenvalues"].shape or not np.allclose(ev, rep["eigenvalues"], rtol=1e-6,
                                                                    atol=1e-9*np.max(np.abs(m))):
             raise ValueError("principal values contradict the tensor")
+        if out.method in METHODS[:4]:
+            if out.component_std is None or np.any(out.component_std <= 0):
+                raise ValueError("a measured result needs a positive uncertainty")
+            if not out.quality.get("signal_evidence"):
+                out.quality["signal_evidence_missing"] = True
         if model is not None:
-            got = model.td(out.axis) if out.domain == "td" else model.fd_minus_dc(2*np.pi*out.axis)
-            size = np.linalg.norm(m) if out.domain == "td" else np.linalg.norm(m)+np.linalg.norm(got)
-            off = np.linalg.norm(got-m) if out.domain == "td" else (
-                np.linalg.norm(model.fd(2*np.pi*out.axis)-m) if model.C0 is not None else 0.0)
-            if off > .5*size:
+            # Judge the model on the data in the file, never on flags in the file.
+            off, chi = _model_mismatch(out, model)
+            if off > .25:
                 raise ValueError("relaxation model contradicts the tensor")
+            out.quality["relaxation"] = {"relative_residual": off, "chi2_per_row": chi, "recomputed": True,
+                                         "ok": _model_ok({"relative_residual": off, "chi2_per_row": chi})}
+            if out.domain == "td":
+                # The gates themselves are not in the file, so only the draws can be
+                # re-judged; without them a loaded decay has no absolute spectrum.
+                done = quality.get("decay_complete") is True and draws is not None
+                if done:
+                    amount = np.trace(draws[1], axis1=2, axis2=3)
+                    share = amount[:, draws[0] < .999/out.axis[-1]].sum(1)/np.maximum(amount.sum(1), 1e-300)
+                    done = bool(share.mean()+share.std(ddof=1) <= MAX_SLOW_SHARE)
+                out.quality["decay_complete"] = done
+                out.quality["step_response_identifiable"] = done
+        if draws is not None and (len(draws[1]) < 2 or not np.max(np.std(draws[1], axis=0)) > 0):
+            raise ValueError("bootstrap draws carry no spread")
         return out
+
+
+def _model_mismatch(result, model):
+    """Relative residual and chi2 per row of a relaxation model against the tensors.
+
+    Scaled by the data only. Without C0 a constant real tensor is free.
+    """
+    m = result.tensors
+    if result.domain == "td":
+        d = model.td(result.axis)-m
+    elif model.C0 is not None:
+        d = model.fd(2*np.pi*result.axis)-m
+    else:
+        # Without C0 a constant is free, so only the variation can be judged.
+        d = model.fd_minus_dc(2*np.pi*result.axis)-m
+        d = d-np.mean(d.real, axis=0)
+        m = m-np.mean(m.real, axis=0)
+    chi = None
+    if result.component_std is not None and np.all(result.component_std > 0):
+        z = np.abs(pack((d+d.swapaxes(1, 2))/2))/result.component_std
+        chi = float(np.mean(z**2)/(2 if np.iscomplexobj(m) else 1))
+    return float(np.linalg.norm(d)/np.linalg.norm(m)), chi
 
 
 def _relaxation_arrays(d, *, ndim):
@@ -236,7 +275,8 @@ class Excitation:
 
     FD-MPT: list of stepped_sine.Tone. MS-MPT: MultisineDesign. CH-MPT: ChirpDesign
     plus analysis_hz. TD-MPT: dict(current=SampledCurrent single pulse ending at 0, or
-    "measured" to take it from the recorded current channel, half_samples, gates (start, stop, count), holdoff_s, rx_pole_hz, rx_order).
+    "measured" to take it from the recorded current channel, optional slowest_rate_rad_s
+    (a physical lower bound on the relaxation rates, e.g. from a size limit), half_samples, gates (start, stop, count), holdoff_s, rx_pole_hz, rx_order).
     """
     method: str
     design: object
@@ -268,11 +308,12 @@ def record_evidence(ex, rec, *, settle_periods=1, analysed=None):
     if ex.method == "FD-MPT":
         rows = [signal_evidence.stepped_sine(r, t, settle_periods=settle_periods)
                 for r, t in zip(_records(rec), ex.design, strict=True)]
-        return {"reasons": sorted({w for r in rows for w in r["reasons"]}), "untested": []}
+        return {"reasons": sorted({w for r in rows for w in r["reasons"]}), "untested": sorted({w for r in rows for w in r["untested"]})}
     if ex.method == "MS-MPT":
         a = analysed if analysed is not None else multisine.analyse(rec, ex.design, settle_periods=settle_periods)
-        return {"reasons": list(a["reasons"]), "clock_error_ppm": a["leakage"]["clock_error_ppm"],
-                "untested": ["third-order products on excited tones"]}
+        health = signal_evidence.receiver_health(rec.rx_v[:, settle_periods:], rec.current_a[settle_periods:])
+        return {"reasons": sorted(set(a["reasons"]) | set(health)), "clock_error_ppm": a["leakage"]["clock_error_ppm"],
+                "untested": ["third-order products on excited tones", signal_evidence.BELOW]}
     if ex.method == "CH-MPT":
         return signal_evidence.chirp(rec, ex.design, settle_periods=settle_periods)
     return signal_evidence.pulse(rec, half_samples=int(ex.design["half_samples"]), gate_start_s=ex.design["gates"][0])
@@ -357,7 +398,7 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
     relaxation = {"ok": False, "reason": "not fitted"}
     if fit_relaxations and ok.sum() >= 4:
         w, m, cs = 2*np.pi*out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok]
-        model = fit_tensor_fd(w, m, dc_limit=dc_limit, sigma=cs.mean(1))
+        model = fit_tensor_fd(w, m, dc_limit=dc_limit, sigma=out["noise_std"][ok].mean(1))
         relaxation = {"relative_residual": model.diagnostics["relative_residual"],
                       "chi2_per_row": model.diagnostics["chi2_per_row"],
                       "ok": _model_ok(model.diagnostics)}
@@ -375,9 +416,12 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
 
 def _model_ok(diagnostics):
     """A relaxation model may be used for conversion only if it describes the data:
-    5 percent relative residual, or a residual the stated noise explains."""
+    1 percent relative residual, or a residual the noise (without Birge scaling) explains."""
     chi = diagnostics.get("chi2_per_row")
-    return bool(diagnostics["relative_residual"] <= .05 or (chi is not None and chi <= 9))
+    return bool(diagnostics["relative_residual"] <= .01 or (chi is not None and chi <= 9))
+
+
+MAX_SLOW_SHARE = 0.25
 
 
 def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition, method,
@@ -417,7 +461,7 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
     def factor(q):
         return pulse.factor(q, t_zero_s=0.)/(1+np.exp(-np.minimum(q*period/2, 700)))
     rx_pole = d.get("rx_pole_hz")
-    sig = out["component_std"].mean(1)
+    sig = np.sqrt(out["linear"]["noise_std"]**2+(slope*t0_std)**2).mean(1)
     chain = {"factor": factor, "rx_pole_hz": rx_pole, "rx_order": d.get("rx_order", 2), "sigma": sig}
     model = relaxation_model(data.center_s, data.edges_s, out["tensors"], **chain)
     if dc is not None:
@@ -428,13 +472,28 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
     pulsed = model.td(data.center_s, weight=w)
     amp = np.linalg.norm(step, axis=(1, 2))/np.maximum(np.linalg.norm(pulsed, axis=(1, 2)), 1e-300)
     loc = out["location"]
-    iso = np.trace(step, axis1=1, axis2=2)/3
-    done, late = decay_complete(data.center_s, iso,
-                                sigma=np.sqrt(np.sum(out["component_std"][:, :3]**2, axis=1))/3*np.maximum(amp, 1.0))
-    # An incomplete decay leaves slow, weakly excited terms open: both the step response
-    # and the spectrum then depend on relaxations the gates cannot resolve.
+    # The draws always admit relaxations down to 1.5 decades below the last gate; their
+    # spread is what the stated uncertainty of step response and spectrum is made of.
+    edge = 1/data.center_s[-1]
+    known = d.get("slowest_rate_rad_s")
+    if known is not None and not (np.isfinite(known) and known > 0):
+        raise ValueError("slowest_rate_rad_s must be positive")
+    slow_decades = 1.5 if known is None else float(np.clip(np.log10(edge/known), 0.0, 1.5))
     draws = relaxation_draws(data.center_s, data.edges_s, out["tensors"], out["component_std"],
-                             slow_decades=.3 if done else 1.5, n=bootstrap, **chain)
+                             slow_decades=slow_decades, n=bootstrap, **chain)
+    # Two checks on the measured gates, not on the point fit, whose grid stops at
+    # 1/t_last and would certify itself: the late slope, and the share of slow terms in
+    # the wide fit (the finite pulse suppresses them in the gates themselves).
+    raw = np.trace(out["tensors"], axis1=1, axis2=2)/3
+    raw_std = np.sqrt(np.sum(out["component_std"][:, :3]**2, axis=1))/3
+    steep, late = decay_complete(data.center_s, raw, sigma=raw_std)
+    amount = np.trace(draws[1], axis1=2, axis2=3)
+    share = amount[:, draws[0] < .999*edge].sum(1)/np.maximum(amount.sum(1), 1e-300)
+    late["slow_share"], late["slow_share_std"] = float(share.mean()), float(share.std(ddof=1))
+    done = bool(steep and share.mean()+share.std(ddof=1) <= MAX_SLOW_SHARE)
+    slow_rate = edge/3 if known is None else min(known, edge)
+    slow_max = 0.0 if known is not None and known >= edge else slow_limit(data.center_s, raw, raw_std, slow_rate, zeta=model.zeta, edges=data.edges_s,
+                          weight=lambda z: factor(z)*(rx_pole_factor(z, rx_pole, d.get("rx_order", 2)) if rx_pole else 1))
     copies = np.array([pack(replace(model, zeta=draws[0], C=c).td(data.center_s)) for c in draws[1]])
     std = np.maximum(np.sqrt(copies.var(0, ddof=1)+(copies.mean(0)-pack(step))**2), 1e-30)
     return MPTResult("TD-MPT", "td", data.center_s, step, std, frame_id,
@@ -449,6 +508,9 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
                                            "chi2_per_row": model.diagnostics["chi2_per_row"],
                                            "ok": _model_ok(model.diagnostics)},
                             "decay_complete": done, "step_response_identifiable": done, "late_decay": late, "time_zero_std_s": t0_std,
+                            "slow_limit_m3": slow_max, "slow_limit_rate_rad_s": slow_rate,
+                            "assumption": f"no relaxation slower than {slow_rate:.4g} rad/s"
+                                          + ("" if known is None else " (stated by the operator)"),
                             "ridge": model.diagnostics["ridge"], "chi2_per_row": model.diagnostics["chi2_per_row"],
                       "std_note": "bootstrap of gate noise through the pulse-corrected fit; model error excluded"},
                      model, dc, draws)
@@ -535,13 +597,24 @@ def to_fd(result, frequency_hz):
 
 
 def imaginary_from_decay(result, frequency_hz):
-    """Im M(w) of a TD result. Needs no DC limit and tolerates slow relaxations."""
+    """Im M(w) of a TD result: (values, component std or None, support mask).
+
+    Needs no DC limit and is insensitive to slow relaxations. The std comes from the
+    bootstrap draws and can be large at the band edges.
+    """
     f = axis(frequency_hz, "frequency")
     if result.domain != "td":
         raise ValueError("time-domain result required")
     w = 2*np.pi*f
     lo, hi = result.band
-    return _model(result).fd_minus_dc(w).imag, (w >= lo*(1-1e-9)) & (w <= hi*(1+1e-9))
+    model = _model(result)
+    im = model.fd_minus_dc(w).imag
+    std = None
+    if result.draws is not None:
+        z, copies = result.draws
+        d = np.array([pack(replace(model, zeta=z, C=c).fd_minus_dc(w).imag) for c in copies])
+        std = np.sqrt(d.var(0, ddof=1)+(d.mean(0)-pack(im))**2)
+    return im, std, (w >= lo*(1-1e-9)) & (w <= hi*(1+1e-9))
 
 
 def to_td(result, t_s, *, factor=None):
@@ -576,7 +649,14 @@ def converted_std(result, ax, *, domain):
                 return None
             rows.append(pack(replace(result.model, zeta=z, C=c, C0=result.dc_limit-c.sum(0)).fd(2*np.pi*ax)))
     d = np.asarray(rows)
-    off = 0.0 if point is None else np.abs(d.mean(0)-point)**2
+    extra = 0.0
+    limit = result.quality.get("slow_limit_m3")
+    if result.domain == "td" and domain == "fd" and limit is not None:
+        # A slow term the gates cannot exclude shifts the isotropic part of the spectrum.
+        x = 1j*2*np.pi*ax/result.quality["slow_limit_rate_rad_s"]
+        extra = np.zeros((len(ax), 6))
+        extra[:, :3] = (limit/2*np.abs(x/(1+x)))[:, None]
+    off = extra**2 if point is None else np.abs(d.mean(0)-point)**2+extra**2
     if np.iscomplexobj(d):
         return np.sqrt((d.real.var(0, ddof=1)+d.imag.var(0, ddof=1)+off)/2)
     return np.sqrt(d.var(0, ddof=1)+off)

@@ -107,6 +107,7 @@ def invert_spectrum(spectrum, probe, *, position_m=None, bounds=None, max_condit
     nf = len(y)
     tensors = np.full((nf, 3, 3), np.nan+0j)
     std = np.full((nf, 6), np.nan)
+    noise_std = np.full((nf, 6), np.nan)
     cov = np.full((nf, 6, 6), np.nan)
     status, rms, cond, rank = [], [], [], []
     for k in range(nf):
@@ -119,7 +120,8 @@ def invert_spectrum(spectrum, probe, *, position_m=None, bounds=None, max_condit
             tensors[k] = q["tensor"]
             # Birge scaling: a residual above the noise widens the stated uncertainty.
             birge = max(1.0, q["normalized_residual_rms"] or 1.0)
-            std[k] = q["component_std_noise_only"]*birge
+            noise_std[k] = q["component_std_noise_only"]
+            std[k] = noise_std[k]*birge
             _, sv, vh = np.linalg.svd(a/s[k][:, None], full_matrices=False)
             cov[k] = (vh.T/sv**2)@vh*birge**2
     solved = np.isfinite(std).all(axis=1)
@@ -138,7 +140,7 @@ def invert_spectrum(spectrum, probe, *, position_m=None, bounds=None, max_condit
             size = np.linalg.norm(tensors[solved], axis=(1, 2))[:, None]
             std[solved] = np.maximum(std[solved], size)
     good = np.isfinite(tensors).all(axis=(1, 2))
-    return {"frequency_hz": spectrum.frequency_hz, "tensors": tensors, "component_std": std,
+    return {"frequency_hz": spectrum.frequency_hz, "tensors": tensors, "component_std": std, "noise_std": noise_std,
             "covariance": cov, "status": status, "normalized_rms": rms, "condition": cond, "rank": rank,
             "solved": good, "position_m": position, "position_known": position_m is not None,
             "location": loc, "eigen": eigen_report(tensors[good]) if good.sum() else None,
@@ -155,8 +157,10 @@ def pose_gap(a, b):
 
 def check_background_pose(sample_pose, air_pose, tolerance):
     """Raise unless the air pose is within (metres, degrees) of the sample pose."""
+    if len(tolerance) != 2 or not all(np.isfinite(t) and t >= 0 for t in tolerance):
+        raise ValueError("finite background tolerance required")
     d, a = pose_gap(sample_pose, air_pose)
-    if d > tolerance[0] or a > tolerance[1]:
+    if not (d <= tolerance[0] and a <= tolerance[1]):
         raise ValueError("background pose does not match")
     return d, a
 
@@ -180,7 +184,7 @@ def subtract(sample, air_before, air_after=None, *, max_drift_ohm=None, pose_tol
     b, bs = air_before["z_ohm"], air_before["sigma_ohm"]
     if air_after is not None:
         drift = float(np.max(np.abs(air_after["z_ohm"]-b)))
-        if max_drift_ohm is None or drift > max_drift_ohm:
+        if max_drift_ohm is None or not np.isfinite(max_drift_ohm) or not drift <= max_drift_ohm:
             raise ValueError("background drift exceeds budget; repeat air")
         b = (b+air_after["z_ohm"])/2
         bs = np.sqrt(bs**2+air_after["sigma_ohm"]**2)/2
@@ -190,16 +194,16 @@ def subtract(sample, air_before, air_after=None, *, max_drift_ohm=None, pose_tol
 def stack(per_pose, *, confidence=None, meta=None, pool_sigma=True):
     """List of (frequency_hz, dz (F,C), sigma (F,C), pose) to SpectrumSet.
 
-    pool_sigma replaces each sigma by its rms over poses. The receiver noise is common,
-    while a sigma from a few periods is itself noisy; weighting by it would favour poses
-    whose noise happened to look small and understate the final uncertainty.
+    pool_sigma lifts each sigma to at least the median over poses. A sigma from a few
+    periods is itself noisy, and weighting by a small one would favour that pose and
+    understate the final uncertainty. A pose that really is noisier keeps its own sigma.
     """
     f = per_pose[0][0]
     if any(len(p[0]) != len(f) or not np.allclose(p[0], f, rtol=1e-12) for p in per_pose):
         raise ValueError("every pose must cover the same frequencies")
     sigma = np.stack([p[2] for p in per_pose], axis=1)
     if pool_sigma:
-        sigma = np.broadcast_to(np.sqrt(np.mean(sigma**2, axis=1, keepdims=True)), sigma.shape).copy()
+        sigma = np.maximum(sigma, np.median(sigma, axis=1, keepdims=True))
     return SpectrumSet(np.asarray(f, float), np.stack([p[1] for p in per_pose], axis=1), sigma,
                        np.stack([p[3] for p in per_pose]), confidence, dict(meta or {}))
 

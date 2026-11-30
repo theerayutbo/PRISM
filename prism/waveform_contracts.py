@@ -129,16 +129,22 @@ def current_matches(spec, current):
     Checks where the energy sits, not its size: line waveforms on their bins, a chirp
     inside its band, a bipolar pulse antisymmetric and off for most of the period.
     """
-    x = np.asarray(current, float).mean(0)
-    x = x-x.mean()
+    rows = np.asarray(current, float)
+    rows = rows-rows.mean(axis=1, keepdims=True)
+    x = rows.mean(0)
+    size = np.linalg.norm(x)
+    if size == 0 or np.max(np.abs(rows)) > MAX_CURRENT_A:
+        return False
+    # Every period has to be the same current, not only their average.
+    if np.any(rows@x < .9*np.linalg.norm(rows, axis=1)*size) or np.any(np.abs(rows@x/size**2-1) > .2):
+        return False
     p = np.abs(np.fft.rfft(x))**2
     total = p[1:].sum()
-    if total <= 0:
-        return False
     if spec["type"] == "sine":
         return bool(p[spec["cycles"]] >= .9*total)
     if spec["type"] == "multisine":
-        return bool(p[spec["bins"]].sum() >= .9*total)
+        lines = p[spec["bins"]]
+        return bool(lines.sum() >= .9*total and lines.min() > 1e-6*lines.max())
     if spec["type"] == "chirp":
         f = np.arange(len(p))*spec["sample_rate_hz"]/spec["samples"]
         band = (f >= .5*spec["f_start_hz"]) & (f <= 1.5*spec["f_stop_hz"])
@@ -205,6 +211,7 @@ def save_record(path, rec, metadata):
 LIVE_TIMESTAMPS = ("host_command_and_poll_not_hardware_timestamp", "hardware_trigger_timestamp")
 MOCK_LABELS = {"timestamp_source": "synthetic_host_window_not_adc", "trigger": "synthetic_generator_start"}
 MOCK_SENSE = "mock-ideal-sense"
+MAX_CURRENT_A = 100.0
 
 
 def _check_source(meta):
@@ -218,7 +225,8 @@ def _check_source(meta):
         raise ValueError("measured, calibrated current channel required")
     sense = s["calibration_id"].strip()
     if meta["mode"] == "mock":
-        if any(meta[k] != v for k, v in MOCK_LABELS.items()) or sense != MOCK_SENSE:
+        if (any(meta[k] != v for k, v in MOCK_LABELS.items()) or sense != MOCK_SENSE
+                or meta.get("hardware_validated", False) is not False):
             raise ValueError("mock record carries non-mock source labels")
     elif meta["mode"] == "recorded_live":
         if (meta["timestamp_source"] not in LIVE_TIMESTAMPS or "synthetic" in meta["trigger"].lower()
@@ -384,7 +392,7 @@ class ReplaySource:
         for p in self.paths:
             r = load_record(p)
             m = r.metadata
-            body = hashlib.sha256(r.record.rx_v.tobytes()+r.record.current_a.tobytes()).hexdigest()
+            body = hashlib.sha256(r.record.rx_v.tobytes()).hexdigest()
             if m["capture_id"] in ids or m["request_id"] in requests or body in contents:
                 raise ValueError("duplicate capture")
             ids.add(m["capture_id"])

@@ -76,6 +76,26 @@ def test_replayed_or_repeated_data_cannot_turn_green():
     assert out["criteria"]["poses"]["value"] == 7 and not out["sufficient"]
 
 
+@pytest.mark.parametrize("pose_jitter,data_jitter", [(1e-8, 1e-12), (5e-5, None)])
+def test_parked_probe_is_not_many_poses(pose_jitter, data_jitter):
+    """Near-copies of seven poses: exact replay with float noise, and tracker jitter."""
+    rng = np.random.default_rng(3)
+    base = scan_poses(7)
+    poses = np.repeat(base, 4, axis=0).copy()
+    poses[:, :3, 3] += rng.normal(size=(28, 3))*pose_jitter
+    a = INVERSE.design(POS, poses)
+    m = rng.normal(size=(3, 6))+1j*rng.normal(size=(3, 6))
+    clean = m@a.T
+    s = np.full(clean.shape, 1e-3*np.abs(clean).max())
+    noise = s*(rng.normal(size=s.shape)+1j*rng.normal(size=s.shape))
+    if data_jitter is not None:
+        noise = np.repeat(noise[:, ::4], 4, axis=1)*(1+data_jitter*rng.normal(size=s.shape))
+        clean = np.repeat(clean[:, ::4], 4, axis=1)
+    out = feed(SufficiencyGate(), a, clean+noise, s)
+    assert out["criteria"]["poses"]["value"] == 7 and not out["sufficient"]
+    assert (out["criteria"]["signal"]["value"] == ["repeated_observation"]) == (data_jitter is not None)
+
+
 def test_green_is_withdrawn_when_data_change_or_a_criterion_fails():
     a, y, s = data(30)
     _, other, _ = data(30, seed=5)
@@ -183,7 +203,8 @@ def test_runner_restarts_on_selection_and_writes_state(tmp_path):
         while not r.state()["terminal"] and time.time() < deadline:
             time.sleep(.1)
         assert r.state()["decision"]["action"] == "STOP_BUDGET"
-        assert json.loads((tmp_path/"unified-state.json").read_text())["mode"] == "mock"
+        time.sleep(.3)
+        assert json.loads((tmp_path/"unified-state.json").read_text())["decision"]["action"] == "STOP_BUDGET"
         r.select("multisine")
         assert r.state()["selection"] == "multisine"
         with pytest.raises(ValueError):
@@ -297,7 +318,27 @@ def test_foreign_host_header_is_refused(server):
 
 
 def test_page_withdraws_green_when_the_server_is_lost():
-    assert "el('lamp').className='lamp bad'" in HTML and "last=''" in HTML
+    assert "el('lamp').className='lamp bad'" in HTML and "last=''" in HTML and "AbortSignal.timeout" in HTML
+
+
+def test_slow_client_does_not_block_the_server(server):
+    host, port = server.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port))) as idle:
+        idle.sendall(b"GET /unified HT")
+        t0 = time.time()
+        assert get(server+"/unified/state").status == 200 and time.time()-t0 < 5
+
+
+def test_state_directory_failure_is_visible_and_not_fatal(tmp_path):
+    (tmp_path/"unified-state.tmp").mkdir()
+    r = SessionRunner(waveform="chirp", interval_s=.01, directory=tmp_path, max_poses=2).start()
+    try:
+        deadline = time.time()+30
+        while not r.state()["terminal"] and time.time() < deadline:
+            time.sleep(.1)
+        assert r.state()["terminal"] and r._thread.is_alive() and "persist_error" in r.state()
+    finally:
+        r.close()
 
 
 def test_waveform_selection_needs_header_and_valid_value(server):

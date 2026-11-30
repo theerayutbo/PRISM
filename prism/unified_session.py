@@ -28,7 +28,7 @@ SELECTIONS = tuple(WAVEFORMS)+("auto",)
 
 def shortlist():
     f = np.geomspace(2e3, 9e4, 10)
-    return {"sine": Candidate("sine", {"frequencies_hz": f, "periods": 5, "amplitude_v": 1.}),
+    return {"sine": Candidate("sine", {"frequencies_hz": f, "periods": 4, "amplitude_v": 1., "samples": 4096}),
             "pulse": Candidate("pulse", {"width_s": 2e-4, "drive_v": 1.2, "periods": 96}),
             "multisine": Candidate("multisine", {"frequencies_hz": f, "periods": 12, "amplitude_v": 1.}),
             "chirp": Candidate("chirp", {"f_start_hz": 800., "f_stop_hz": 1e5, "duration_s": .0155, "periods": 12,
@@ -134,16 +134,18 @@ class UnifiedSession:
         scan = self.scans[method]
         warnings = []
         if method == "TD-MPT":
-            warnings = sorted({w for c in scan for r in (c.sample, c.air) for w in record_evidence(ex, r)["reasons"]})
-            state = self._td_gate(ex, warnings)
+            seen = [record_evidence(ex, r) for c in scan for r in (c.sample, c.air)]
+            warnings = sorted({w for e in seen for w in e["reasons"]})
+            state = self._td_gate(ex, warnings, sorted({w for e in seen for w in e["untested"]}))
         else:
             f = [t.frequency_hz for t in ex.design] if method == "FD-MPT" else (
                 ex.design.frequency_hz if method == "MS-MPT" else ex.analysis_hz)
             cal = ideal_calibration(bench, f)
             rows, evidence, conf, _ = _fd_rows(scan, ex, 1, .99, STRICT_POSE)
             warnings = sorted({w for e in evidence for w in e["reasons"]})
+            untested = sorted({w for e in evidence for w in e["untested"]})
             spec = apply_calibration(stack(rows, confidence=conf), cal)
-            state = self.gates[method].evaluate_spectrum(spec, INVERSE, POSITION, warnings=warnings)
+            state = self.gates[method].evaluate_spectrum(spec, INVERSE, POSITION, warnings=warnings, untested=untested)
         self._gate_state = state
         self._warnings[method] = warnings
         self._result = None
@@ -156,7 +158,7 @@ class UnifiedSession:
                 self._result = None
                 self.log[-1]["note"] = str(exc)
 
-    def _td_gate(self, ex, warnings):
+    def _td_gate(self, ex, warnings, untested):
         from .td_mpt import assemble
         from .td_signal import apply_gates, extract, log_gates
         d = ex.design
@@ -168,7 +170,7 @@ class UnifiedSession:
         data = assemble(gates, [c.pose for c in self.scans["TD-MPT"]], ref)
         y, s = data.scaled()
         return self.gates["TD-MPT"].evaluate(y, s, INVERSE.design(POSITION, data.poses), 1,
-                                             warnings=warnings)
+                                             warnings=warnings, untested=untested)
 
     def _decide(self, method):
         plan = self.planner.status()
@@ -246,7 +248,8 @@ class UnifiedSession:
     def _result_panels(self):
         r = self._result
         out = {"result": {"method": r.method, "condition": r.quality["condition"],
-                          "relaxation": r.quality.get("relaxation"), "decay_complete": r.quality.get("decay_complete")}}
+                          "relaxation": r.quality.get("relaxation"), "decay_complete": r.quality.get("decay_complete"),
+                          "assumption": r.quality.get("assumption")}}
         f = np.geomspace(max(r.band[0], 2*np.pi*400), r.band[1], 40)/(2*np.pi)
         d = r.eigen()["frame"]
 
@@ -348,11 +351,24 @@ class SessionRunner:
                 session.failed = state
                 moved = False
             with self._lock:
-                if gen == self._generation:
+                current = gen == self._generation
+                if current:
                     self._state = state
-            if self.directory is not None and moved:
-                self.directory.mkdir(parents=True, exist_ok=True)
-                tmp = self.directory/"unified-state.tmp"
-                tmp.write_text(json.dumps(state, allow_nan=False))
-                tmp.replace(self.directory/"unified-state.json")
+            # Disk follows memory, including stops and errors.
+            if self.directory is not None and current:
+                try:
+                    self._persist(state)
+                except OSError as exc:
+                    with self._lock:
+                        self._state = dict(self._state, persist_error=type(exc).__name__)
             self._stop.wait(self.interval_s if moved else .5)
+
+    def _persist(self, state):
+        text = json.dumps(state, allow_nan=False)
+        if text == getattr(self, "_written", None):
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        tmp = self.directory/"unified-state.tmp"
+        tmp.write_text(text)
+        tmp.replace(self.directory/"unified-state.json")
+        self._written = text

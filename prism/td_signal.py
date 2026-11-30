@@ -43,8 +43,9 @@ def time_zero(t_s, current_a, *, search_start_s=0.0, high=0.8, low=0.2):
     """Turn-off end from the falling current edge.
 
     A line is fitted through the samples between `high` and `low` of the peak and
-    extrapolated to zero. Returns (t0, fall_time, peak). With no sample inside the edge
-    the result is only known to about a sample; `extract` reports that resolution.
+    extrapolated to zero when at least two samples lie inside the edge. Otherwise the
+    middle of the last current-carrying sample interval is used, known to one sample;
+    `extract` reports that resolution. Returns (t0, fall_time, peak).
     """
     t, i = np.asarray(t_s, float), np.asarray(current_a, float)
     if t.shape != i.shape or t.ndim != 1:
@@ -55,20 +56,22 @@ def time_zero(t_s, current_a, *, search_start_s=0.0, high=0.8, low=0.2):
     peak = float(y[ok].max())
     if peak <= 0:
         raise ValueError("no excitation current")
-    # Last sample above `high`, then first below `low` after it.
     above = np.flatnonzero(ok & (y >= high*peak))
     last = above[-1]
     below = np.flatnonzero((np.arange(len(y)) > last) & (y <= low*peak))
     if not len(below):
         raise ValueError("current does not turn off inside the record")
-    first = below[0]
-    idx = np.arange(last, first+1)
-    # Use interior samples when available; the corner samples bend the line.
-    use = idx[1:-1] if len(idx) >= 4 else idx
-    slope, icpt = np.polyfit(t[use], y[use], 1)
-    if slope >= 0:
-        raise ValueError("invalid turn-off edge")
-    return float(-icpt/slope), float(-peak/slope), peak
+    inside = np.arange(last+1, below[0])
+    if len(inside) >= 2:
+        slope, icpt = np.polyfit(t[inside], y[inside], 1)
+        if slope >= 0:
+            raise ValueError("invalid turn-off edge")
+        return float(-icpt/slope), float(-peak/slope), peak
+    # The edge is not resolved: the current reaches zero between the last sample that
+    # still carries current and the next one. The middle of that interval is unbiased.
+    on = np.flatnonzero((np.arange(len(y)) >= last) & (y > .02*peak))
+    k = min(int(on[-1]), len(t)-2)
+    return float((t[k]+t[k+1])/2), float(t[1]-t[0]), peak
 
 
 def quantisation_v(record):
@@ -81,7 +84,8 @@ def quantisation_v(record):
     lsb = record.meta.get("adc_lsb_v")
     if lsb is None or record.rx_v.shape[1] < 2:
         return 0.0
-    scatter = float(np.median(np.std(record.rx_v, axis=1, ddof=1)))
+    # Low percentile: part of the record may be dithered by signal slope, the rest not.
+    scatter = float(np.percentile(np.std(record.rx_v, axis=1, ddof=1), 10))
     return float(lsb/np.sqrt(12)/record.rx_gain) if scatter < .5*lsb else 0.0
 
 
@@ -137,7 +141,7 @@ def extract(record, *, half_samples, saturation_v, holdoff_s, air=None, air_afte
             a, as_, _ = reduce(air_after)
             off = t > t0+holdoff_s
             drift = float(np.max(np.abs((a-b)[:, off & ~clipped]))) if np.any(off & ~clipped) else np.inf
-            if max_air_drift is None or drift > max_air_drift:
+            if max_air_drift is None or not np.isfinite(max_air_drift) or not drift <= max_air_drift:
                 raise ValueError("background drift exceeds budget; repeat air")
             b, bs = (a+b)/2, np.sqrt(as_**2+bs**2)/2
         v, sem = v-b, np.sqrt(sem**2+bs**2)
@@ -147,7 +151,7 @@ def extract(record, *, half_samples, saturation_v, holdoff_s, air=None, air_afte
     level = np.abs(current)/peak
     end = int(np.searchsorted(t, t0))
     inside = int(np.sum((level[:end+1] > .2) & (level[:end+1] < .8) & (t[:end+1] > t0-10*dt)))
-    resolution = dt/np.sqrt(12)/(1+inside)
+    resolution = dt/np.sqrt(12)/(inside if inside >= 2 else 1)
     off_clipped = np.flatnonzero(clipped & (t > t0))
     recovery = (t[off_clipped[-1]]-t0) if len(off_clipped) else 0.0
     # Every on-time sample is unusable; the last clipped sample sets recovery.

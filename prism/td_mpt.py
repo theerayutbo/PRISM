@@ -70,8 +70,8 @@ def assemble(gate_list, poses, reference_a, *, meta=None, pool_sigma=True):
     v = np.stack([g.v[:, j].T for g, j in zip(gate_list, picks)], axis=1)
     s = np.stack([g.sigma[:, j].T for g, j in zip(gate_list, picks)], axis=1)
     if pool_sigma:
-        # Receiver noise is common to all poses; a per-pose estimate from few repeats is noisy.
-        s = np.broadcast_to(np.sqrt(np.mean(s**2, axis=1, keepdims=True)), s.shape).copy()
+        # A per-pose sigma from few repeats is noisy: lift it to the median over poses.
+        s = np.maximum(s, np.median(s, axis=1, keepdims=True))
     center = np.mean([g.center[j] for g, j in zip(gate_list, picks)], axis=0)
     edges = np.mean([g.edges[j] for g, j in zip(gate_list, picks)], axis=0)
     return TDData(center, edges, v, s, np.asarray(poses, float), np.asarray(reference_a, float),
@@ -100,15 +100,17 @@ def solve_linear(data, probe, position_m, *, max_condition=1e4, nonnegative=Fals
     q = design_quality(a)
     if q["rank"] < 6 or q["condition"] is None or q["condition"] > max_condition:
         raise ValueError(f"tensor not observable: rank={q['rank']}, condition={q['condition']}")
-    m, std, cov, rms = [], [], [], []
+    m, std, cov, rms, noise = [], [], [], [], []
     n = len(a)
     for k in range(len(y)):
         b = a/s[k][:, None]
         x, *_ = np.linalg.lstsq(b, y[k]/s[k], rcond=None)
         _, sv, vh = np.linalg.svd(b, full_matrices=False)
         r = np.sqrt(np.sum((b@x-y[k]/s[k])**2)/max(n-6, 1))
+        c = (vh.T/sv**2)@vh
+        noise.append(np.sqrt(np.diag(c)))
         # Birge scaling: a residual above the noise widens the stated uncertainty.
-        c = (vh.T/sv**2)@vh*max(1.0, r)**2
+        c = c*max(1.0, r)**2
         cov.append(c)
         std.append(np.sqrt(np.diag(c)))
         rms.append(r)
@@ -117,7 +119,7 @@ def solve_linear(data, probe, position_m, *, max_condition=1e4, nonnegative=Fals
     if nonnegative:
         w, v = np.linalg.eigh(tensors)
         tensors = (v*np.maximum(w, 0)[:, None, :])@np.swapaxes(v, 1, 2)
-    return {"tensors": tensors, "component_std": np.asarray(std), "covariance": np.asarray(cov),
+    return {"tensors": tensors, "component_std": np.asarray(std), "noise_std": np.asarray(noise), "covariance": np.asarray(cov),
             "normalized_rms": np.asarray(rms), "rank": q["rank"], "condition": q["condition"],
             "singular_values": q["singular_values"], "position_m": np.asarray(position_m, float),
             "observations": n, "nonnegative_projection": bool(nonnegative)}

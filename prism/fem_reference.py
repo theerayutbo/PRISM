@@ -59,6 +59,11 @@ def read_sweep(data_dir, *, case_id, native_phasor="exp(-jwt)", native_units="m^
     m = (m+m.swapaxes(1, 2))/2
     if scale == 0 or not check_passivity(m):
         raise ValueError("sweep is not passive under the declared phasor convention")
+    if np.max(np.abs(m.imag)) < 1e-6*scale:
+        raise ValueError("sweep carries no loss; a conducting object cannot have a purely real tensor")
+    alpha = (parameters or {}).get("alpha_m")
+    if alpha is not None and not 1e-3 < scale/positive(alpha, "alpha_m")**3 < 1e7:
+        raise ValueError("tensor size does not fit the object scale; check the declared units")
     n0 = None
     names = ["Frequencies.csv", "Tensors.csv"]
     if (base/"N0.csv").is_file():

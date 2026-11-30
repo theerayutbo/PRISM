@@ -89,7 +89,9 @@ def test_fold_removes_offset_and_keeps_signal():
 def test_time_zero_is_sub_sample_and_uses_measured_current():
     recs, ends = records(poses=scan_poses(1), obj=truth().fd)
     tr = extract(recs[0][0], half_samples=N//2, saturation_v=.99, holdoff_s=3e-6, air=recs[0][1])
-    assert abs(tr.time_zero_s-ends[0]) < .1/FS
+    # About one sample lies inside this edge, so time zero is known to about a sample.
+    assert abs(tr.time_zero_s-ends[0]) < 3*tr.diagnostics["time_zero_resolution_s"]
+    assert tr.diagnostics["time_zero_resolution_s"] <= 1/FS/np.sqrt(12)+1e-12
     assert tr.reference_a < 5/1.5          # inductive rise: below V/R
 
 
@@ -99,6 +101,21 @@ def test_time_zero_refuses_unresolved_or_missing_edge():
         time_zero(t, np.where(t < 2e-5, 1., 1.))
     with pytest.raises(ValueError):
         time_zero(t, np.zeros(50))
+
+
+def test_resolved_edge_is_located_by_the_line_fit():
+    t = np.arange(400)*1e-7
+    i = np.clip((2e-5+1e-6-t)/1e-6, 0, 1)
+    t0, fall, peak = time_zero(t, i)
+    assert np.isclose(t0, 2.1e-5, atol=1e-9) and np.isclose(fall, 1e-6, rtol=.01) and peak == 1
+
+
+def test_unresolved_edge_is_unbiased_over_sampling_phase():
+    err = []
+    for phase in np.linspace(0, 1, 21, endpoint=False):
+        t = (np.arange(200)+phase)*1e-6
+        err.append(time_zero(t, np.where(t < 1e-4, 1., 0.))[0]-1e-4)
+    assert abs(np.mean(err)) < .05e-6 and np.max(np.abs(err)) <= .5e-6+1e-12
 
 
 def test_unresolved_edge_is_reported_as_timing_uncertainty():

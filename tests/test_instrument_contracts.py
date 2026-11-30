@@ -197,7 +197,7 @@ def rewrite(path, out, **meta):
     {"adc_full_scale_v": "one"}, {"adc_full_scale_v": -1}, {"adc_full_scale_v": 1e-3}, {"adc_bits": 14.0},
     {"specimen_present": "yes"}, {"rx_gain": True}, {"mode": "recorded_live"},
     {"mode": "recorded_live", "timestamp_source": "hardware_trigger_timestamp"},
-    {"trigger": "AWG_PE"}, {"current_sense": {"measured": True, "calibration_id": "bench-7"}}])
+    {"trigger": "AWG_PE"}, {"hardware_validated": True}, {"current_sense": {"measured": True, "calibration_id": "bench-7"}}])
 def test_tampered_records_are_rejected(recorded, tmp_path, meta):
     with pytest.raises(ValueError):
         wc.load_record(rewrite(recorded, tmp_path/"bad.npz", **meta))
@@ -212,6 +212,26 @@ def test_bad_arrays_are_rejected(recorded, tmp_path, make):
         np.savez(tmp_path/"z.npz", rx_v=rx, current_a=cur, metadata=d["metadata"])
     with pytest.raises(ValueError):
         wc.load_record(tmp_path/"z.npz")
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: c*np.array([1, 0, 0, 0])[:, None], lambda c: c*np.array([1, -1, 1, -1])[:, None], lambda c: c*1e6,
+    lambda c: c*np.array([1, 1, 1, 2])[:, None]])
+def test_inconsistent_periods_are_rejected(recorded, tmp_path, change):
+    with np.load(recorded) as d:
+        np.savez(tmp_path/"p.npz", rx_v=d["rx_v"], current_a=change(d["current_a"]), metadata=d["metadata"])
+    with pytest.raises(ValueError, match="does not belong"):
+        wc.load_record(tmp_path/"p.npz")
+
+
+def test_single_line_cannot_pass_as_multisine(recorded, tmp_path):
+    with np.load(recorded) as d:
+        n = d["current_a"].shape[1]
+        b = wc.waveform_specs(MS)[0]["bins"][0]
+        cur = np.tile(.01*np.cos(2*np.pi*b*np.arange(n)/n), (4, 1))
+        np.savez(tmp_path/"s.npz", rx_v=d["rx_v"], current_a=cur, metadata=d["metadata"])
+    with pytest.raises(ValueError, match="does not belong"):
+        wc.load_record(tmp_path/"s.npz")
 
 
 def test_current_of_another_waveform_is_rejected(tmp_path):

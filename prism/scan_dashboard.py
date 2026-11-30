@@ -6,7 +6,8 @@ No hardware activation, no remote endpoints and no live timing claims.
 import argparse
 import json
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 import time
 from urllib.parse import parse_qs,urlsplit
 
@@ -135,6 +136,7 @@ def main():
         rows=iter(())
     exhausted=False
     last=0.0
+    state_lock=threading.Lock()  # the v0.1 replay state is shared by request threads
     runner=None
     if args.unified:
         from .unified_session import SessionRunner
@@ -161,6 +163,18 @@ def main():
                 self.send_error(400);return
             self.send_response(204);self.end_headers()
         def do_GET(self):
+            with state_lock:
+                reply=self.build_reply()
+            if reply is None:
+                return
+            typ,body=reply
+            self.send_response(200)
+            self.send_header("Content-Type",typ)
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def build_reply(self):
             nonlocal exhausted,last,offset
             if self.path.startswith("/unified") and runner is not None and not self.local_host():
                 self.send_error(403);return
@@ -227,15 +241,10 @@ def main():
                 typ="application/json"
             else:
                 self.send_error(404);return
-            self.send_response(200)
-            self.send_header("Content-Type",typ)
-            self.send_header("Cache-Control","no-store")
-            self.send_header("Content-Length",str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            return typ,body
         def log_message(self,*args):
             pass
-    with HTTPServer(("127.0.0.1",args.port),Handler) as server:
+    with ThreadingHTTPServer(("127.0.0.1",args.port),Handler) as server:
         print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}",flush=True)
         if runner is not None:
             print(f"PRISM unified view (synthetic session): http://127.0.0.1:{args.port}/unified",flush=True)

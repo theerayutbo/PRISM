@@ -436,7 +436,7 @@ def fd_to_td(omega, values, t_s, **kw):
     return fit.td(t), fit, (t >= 1/hi) & (t <= 1/lo)
 
 
-def late_rate(t_s, values, *, sigma=None, points=5):
+def late_rate(t_s, values, *, sigma=None, points=3):
     """Local decay rate -d ln(lambda)/dt at the end of the record, and its std.
 
     Uses the last gates that stand above three sigma (or above 1e-6 of the peak).
@@ -471,6 +471,45 @@ def decay_complete(t_s, values, *, sigma=None):
     value = (rate-2*std)*last if np.isfinite(std) else 0.0
     return bool(value >= COMPLETE_DECAY), {"rate_rad_s": rate, "rate_std_rad_s": std, "last_visible_s": last,
                                            "rate_times_t": float(rate*last)}
+
+
+def slow_limit(t_s, values, sigma, zeta_slow, *, zeta=None, weight=None, edges=None, delta_chi2=4.0):
+    """Largest amplitude of one relaxation at `zeta_slow` that the decay still allows.
+
+    Profile likelihood: all other terms are refitted (NNLS) and the misfit may rise by
+    `delta_chi2` (4 is about two sigma). A bootstrap cannot give this, because at the
+    c >= 0 boundary it returns zero again and again. The limit grows without bound as
+    zeta_slow falls, so any absolute spectrum rests on an assumed slowest rate.
+    """
+    t = axis(t_s, "t")
+    y, s = np.asarray(values, float), np.broadcast_to(np.asarray(sigma, float), t.shape)
+    if y.shape != t.shape or not np.all(np.isfinite(s) & (s > 0)):
+        raise ValueError("decay with positive sigma required")
+    z = time_grid_to_zeta(t) if zeta is None else axis(zeta, "zeta")
+    q = np.array([positive(zeta_slow, "slow rate")])
+
+    def w(v):
+        return None if weight is None else np.asarray(weight(v), float)
+    a = td_kernel(t, z, w(z), edges)/s[:, None]
+    col = td_kernel(t, q, w(q), edges)[:, 0]/s
+    b = y/s
+    na = np.linalg.norm(a, axis=0)
+    a = a[:, na > 0]/na[na > 0]
+    nc = np.linalg.norm(col)
+    if nc == 0:
+        return np.inf
+
+    def chi(c):
+        return nnls(a, b-c*col/nc, maxiter=60*a.shape[1])[1]**2
+    sol, _ = nnls(np.column_stack([a, col/nc]), b, maxiter=60*(a.shape[1]+1))
+    best, start = chi(sol[-1]), float(sol[-1])
+    lo, hi = start, start+2.0
+    while chi(hi) < best+delta_chi2 and hi < 1e12:
+        lo, hi = hi, 2*hi+1
+    for _ in range(40):
+        mid = (lo+hi)/2
+        lo, hi = (mid, hi) if chi(mid) < best+delta_chi2 else (lo, mid)
+    return float(hi/nc)
 
 
 def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, **kw):
@@ -897,6 +936,6 @@ def rotate_frame(tensors, frame):
 
 
 __all__ = ["DSRF", "TensorDSRF", "relaxation_grid", "refine_grid", "time_grid_to_zeta", "fd_kernel", "td_kernel",
-           "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "late_rate", "decay_complete", "bootstrap", "identifiability",
+           "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "late_rate", "decay_complete", "slow_limit", "bootstrap", "identifiability",
            "fit_tensor_fd", "fit_tensor_td", "tensor_draws", "fit_common_frame_fd", "joint_diagonalise", "eigen_report", "rotate_frame",
            "pack", "unpack"]
