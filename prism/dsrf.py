@@ -83,10 +83,21 @@ def fd_kernel(omega, zeta):
     return 1/(1+1j*w[:, None]/z[None])
 
 
-def td_kernel(t_s, zeta, weight=None):
-    """T x K real kernel w_k zeta exp(-zeta t), no overflow, underflow is zero."""
+def td_kernel(t_s, zeta, weight=None, edges=None):
+    """T x K real kernel w_k zeta exp(-zeta t), no overflow, underflow is zero.
+
+    With `edges` (T,2), the kernel is averaged over each gate instead of being
+    sampled at t, so wide gates carry no centre-time bias.
+    """
     t, z = axis(t_s, "t"), axis(zeta, "zeta")
-    g = z[None]*np.exp(-np.minimum(t[:, None]*z[None], 745.0))
+    if edges is None:
+        g = z[None]*np.exp(-np.minimum(t[:, None]*z[None], 745.0))
+    else:
+        e = np.asarray(edges, float)
+        if e.shape != (len(t), 2) or not np.isfinite(e).all() or np.any(e[:, 0] < 0) or np.any(e[:, 1] <= e[:, 0]):
+            raise ValueError("gate edges must be (T,2) with 0 <= start < stop")
+        a, width = e[:, :1], (e[:, 1]-e[:, 0])[:, None]
+        g = np.exp(-np.minimum(a*z[None], 745.0))*(-np.expm1(-width*z[None]))/width
     if weight is not None:
         v = np.asarray(weight, float)
         if v.shape != z.shape or not np.isfinite(v).all():
@@ -362,7 +373,7 @@ def _fit_fd_once(w, y, z, sigma, ridge, dc_limit, allow_negative):
 
 
 def fit_td(t_s, values, *, zeta=None, sigma=None, ridge=None, weight=None,
-           dc_limit=None, allow_negative=False, refine=3):
+           dc_limit=None, allow_negative=False, refine=3, edges=None):
     """NNLS fit of an off-time decay lambda(t).
 
     `weight` is a callable zeta -> finite-pulse factor (see prism.pulse). When it
@@ -374,16 +385,16 @@ def fit_td(t_s, values, *, zeta=None, sigma=None, ridge=None, weight=None,
     if y.shape != t.shape or not np.isfinite(y).all():
         raise ValueError("matching finite decay required")
     z = time_grid_to_zeta(t) if zeta is None else axis(zeta, "zeta")
-    return _refined(lambda q: _fit_td_once(t, y, q, sigma, ridge, weight, dc_limit, allow_negative),
-                    z, refine)
+    return _refined(lambda q: _fit_td_once(t, y, q, sigma, ridge, weight, dc_limit, allow_negative,
+                                             edges), z, refine)
 
 
-def _fit_td_once(t, y, z, sigma, ridge, weight, dc_limit, allow_negative):
+def _fit_td_once(t, y, z, sigma, ridge, weight, dc_limit, allow_negative, edges):
     v = np.ones_like(z) if weight is None else np.asarray(weight(z), float)
     scale = float(np.max(np.abs(y)))
     if scale == 0:
         raise ValueError("zero decay")
-    a = td_kernel(t, z, v)
+    a = td_kernel(t, z, v, edges)
     b = y/scale
     s = _component_sigma(sigma, len(t), scale)
     if s is not None:
@@ -574,7 +585,7 @@ def fit_tensor_fd(omega, tensors, *, zeta=None, sigma=None, ridge=1e-10, dc_limi
 
 
 def fit_tensor_td(t_s, tensors, *, zeta=None, sigma=None, ridge=1e-10, weight=None,
-                  dc_limit=None, iterations=20000, tolerance=1e-9):
+                  dc_limit=None, iterations=20000, tolerance=1e-9, edges=None):
     """Joint tensor DSRF of off-time data M(t), optional finite-pulse weight."""
     t = axis(t_s, "t")
     m = np.asarray(tensors, float)
@@ -586,7 +597,7 @@ def fit_tensor_td(t_s, tensors, *, zeta=None, sigma=None, ridge=1e-10, weight=No
     scale = float(np.max(np.abs(m)))
     if scale == 0:
         raise ValueError("zero tensor decay")
-    a, y = td_kernel(t, z, v), m/scale
+    a, y = td_kernel(t, z, v, edges), m/scale
     if sigma is not None:
         s = np.broadcast_to(np.asarray(sigma, float), (len(t),))/scale
         if not np.all(np.isfinite(s) & (s > 0)):
