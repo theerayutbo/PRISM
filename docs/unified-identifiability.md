@@ -124,7 +124,7 @@ and four times), above 88 percent for single poles at noise 1e-3 to 1e-5 of the 
 candidates are added around the poles in use. The intervals agree with two independent solvers
 (SLSQP and a cutting-plane LP). A solver that fails returns no bound. Rates that leave no trace, such
 as those beyond the receiver, stay in the problem and are limited by the amplitude bound alone.
-Outside the frequency and time window of the data nothing is identified. They contain noise only. In the
+Outside the frequency and time window of the data nothing is identified. The intervals contain noise only. In the
 [benchmark](benchmarks/unified-benchmark.md) the median coverage of the pulse intervals was 100 percent with
 and without coil-model error, 89 percent in one joint case. Larger pose or calibration errors are not in them.
 
