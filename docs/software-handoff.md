@@ -1,3 +1,6 @@
+> Update 2026-11-30: the CI gaps described below are closed for the mock path (runs 46095518701 and
+> 46095518744). FEM execution and all hardware items are still open. See [unified-audit](unified-audit.md).
+
 # Software commissioning and hardware handoff
 
 ## Local closed-loop software demonstration

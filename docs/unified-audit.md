@@ -27,7 +27,7 @@ cover both, on the mock path only.
 | Filament loop field | `prism.coil_field` | Kept as the inverse model. A second, independent elliptic-integral multi-turn model is added for validation |
 | Analytic sphere | `prism.solver_benchmark.sphere_tensor` | Kept. Pole form and permeable sphere are added beside it |
 | FEM CSV import, sweep provenance | `prism.reference_bank`, `prism.fem_runner` | Kept for exact-row import. A whole-sweep reader is added for DSRF |
-| Scan sufficiency gate | `prism.scan_monitor` | Keeps the definition of the green indicator |
+| Scan sufficiency gate | `prism.scan_monitor` | Unchanged for the existing scan view. The unified view uses `prism.sufficiency`, which applies the same kind of limits to any axis and adds coverage and signal criteria |
 | Pose association, motion bounds | `prism.pose_join`, `prism.continuous_fusion`, `prism.live_timing` | Reused through adapters |
 | Stop latch, release gate | `prism.hardware_session` | `LIVE_CONTINUOUS_RELEASED` stays `False` |
 | Instrument I/O | RedPitayaCore-MCP | No SCPI or socket code is added to PRISM |

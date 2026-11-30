@@ -6,12 +6,23 @@ Research hypothesis: find a frequency band that suppresses sensitivity to intern
 
 Initial focus: non-ferrous metal specimens (copper, brass, aluminium), stepped-sine excitation, paired TX/RX measurements, fixed geometry first. Later: optical scanning, pulse induction, and representation comparisons.
 
+## Unified adaptive MPT platform (v0.2.0)
+
+Four excitation methods in one offline pipeline: stepped sine, pulse induction, multisine and
+chirp. Implemented, tested and simulated on synthetic raw data. **Hardware-unverified.**
+
+- [Architecture](docs/unified-architecture.md) · [API](docs/unified-api.md) · [Commissioning gates](docs/unified-commissioning.md) · [Limitations and reviews](docs/unified-limitations.md) · [Literature](docs/unified-literature.md) · [Audit](docs/unified-audit.md)
+- [Benchmark report](docs/benchmarks/unified-benchmark.md): synthetic only, with a forward model that differs from the inverse; negative results included.
+- Dashboard: `python -m prism.scan_dashboard --unified`, then http://127.0.0.1:8765/unified. Green means nine explicit sufficiency criteria hold. It is not a probability that the material is right.
+- Physics-based optimisation with an online surrogate. No trained model. In the benchmark the Bayesian search beats random search but not the deterministic baseline.
+- Live waveform use is refused in code. See the commissioning gates.
+
 ## Research documentation
 - [Literature review](docs/literature-review.md)
 - [Roadmap and acceptance gates](docs/roadmap.md)
 - [Measurement protocol](docs/measurement-protocol.md)
 
-## Offline baseline v0.1.0
+## Offline baseline (v0.1.0 modules)
 Python 3.11+:
 
 ```sh
@@ -49,10 +60,10 @@ Run `python -m prism.scan_dashboard` and open http://127.0.0.1:8765 for a local 
 
 ## Adaptive scan commissioning
 
-See [software handoff and hardware acceptance](docs/software-handoff.md). Run `python -m prism.adaptive_session --raw-mock --output-dir captures/raw-demo` and `python -m prism.scan_dashboard --session-dir captures/raw-demo` in separate terminals. The targeted offline raw-to-MPT adaptive workflow has passed; actual FEM, the full CI suite, and live continuous hardware integration remain unverified.
+See [software handoff and hardware acceptance](docs/software-handoff.md). Run `python -m prism.adaptive_session --raw-mock --output-dir captures/raw-demo` and `python -m prism.scan_dashboard --session-dir captures/raw-demo` in separate terminals. The offline raw-to-MPT adaptive workflow and the CI suite on the mock path pass; actual FEM execution and live continuous hardware integration remain unverified.
 
 ## Four-package validation follow-up
-Cross-repository mock CI is configured in [integration.yml](.github/workflows/integration.yml), pinned to reviewed Core and Spatial commits. Full CI and actual MCP transport are not yet verified. Generate 54 unsolved material/shape/refinement FEM cases using `python -m prism.fem_cases --output-dir captures/fem-cases`. The local generator tests passed; actual Netgen/NGSolve runs remain pending. Run grouped classification via `python -m prism.material_benchmark --output-dir captures/classification-demo` after installing the classification extra. Local targeted tests: 10 passed, including FEM case-generation and classification checks; this is not the full repository suite. See [software handoff](docs/software-handoff.md).
+Cross-repository mock CI is configured in [integration.yml](.github/workflows/integration.yml), pinned to reviewed Core and Spatial commits. CI covers the stdio MCP transport on the mock path only. Generate 54 unsolved material/shape/refinement FEM cases using `python -m prism.fem_cases --output-dir captures/fem-cases`. The local generator tests passed; actual Netgen/NGSolve runs remain pending. Run grouped classification via `python -m prism.material_benchmark --output-dir captures/classification-demo` after installing the classification extra. Local targeted tests: 10 passed, including FEM case-generation and classification checks; this is not the full repository suite. See [software handoff](docs/software-handoff.md).
 
 ## Hardware interface staging
-[Hardware interface handoff](docs/hardware-interface-handoff.md): actual online mock MCP adapter, incremental pose stream, recorded-live calibration/timing fusion and stop controller. Run `python -m prism.hardware_mock` with local Core and Spatial Python environments. Live finite-window path is staged behind a closed hardware release gate. Four targeted timing/pose-log tests passed; actual MCP transport and board behavior not yet qualified.
+[Hardware interface handoff](docs/hardware-interface-handoff.md): actual online mock MCP adapter, incremental pose stream, recorded-live calibration/timing fusion and stop controller. Run `python -m prism.hardware_mock` with local Core and Spatial Python environments. Live finite-window path is staged behind a closed hardware release gate. MCP transport is covered by CI in mock mode; board behaviour is not qualified.
