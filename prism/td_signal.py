@@ -141,6 +141,38 @@ def extract(record, *, half_samples, saturation_v, holdoff_s, air=None, air_afte
                       "background_subtracted": air is not None})
 
 
+def measured_pulse(transients, *, floor=5e-3):
+    """Coil current pulse from folded current records, for the pulse-width correction.
+
+    Averages the records, keeps the samples above `floor` of the peak, and closes the
+    pulse at the fitted time zero. This is what "measured current" means downstream:
+    nothing is taken from the commanded voltage. Returns a SampledCurrent ending at 0.
+    """
+    from .pulse import SampledCurrent
+    tr = list(transients)
+    if not tr:
+        raise ValueError("at least one transient required")
+    ref = tr[0].t_s
+    i = np.mean([np.interp(ref, x.t_s, x.current_a) for x in tr], axis=0)
+    i = i*np.sign(i[np.argmax(np.abs(i))])
+    peak = i.max()
+    on = np.flatnonzero((ref < 0) & (i > floor*peak))
+    if len(on) < 4:
+        raise ValueError("current pulse is not resolved")
+    a, b = on[0], on[-1]
+    if np.any(np.diff(on) > 1) and np.max(np.diff(on)) > 3:
+        raise ValueError("current pulse is not a single burst")
+    dt = ref[1]-ref[0]
+    t = np.r_[ref[a]-dt, ref[a:b+1], 0.0]
+    y = np.r_[0.0, i[a:b+1], 0.0]
+    keep = np.r_[True, np.diff(t) > 1e-3*dt]
+    keep[-1] = True
+    if t[-1]-t[-2] <= 1e-3*dt:
+        t, y = np.delete(t, -2), np.delete(y, -2)
+        keep = np.ones(len(t), bool)
+    return SampledCurrent(t[keep], y[keep])
+
+
 @dataclass(frozen=True)
 class Gates:
     edges: np.ndarray            # (G,2) seconds after time zero

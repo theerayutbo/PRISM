@@ -70,11 +70,18 @@ def refine_grid(zeta, c, *, points=6):
     return np.exp(merged[keep])
 
 
-def time_grid_to_zeta(t_s, *, per_decade=12, extend_decades=0.3):
-    """Candidate zeta visible in gates t: roughly 1/t_last to 1/t_first."""
+def time_grid_to_zeta(t_s, *, per_decade=12, extend_decades=0.3, extend_slow=0.0):
+    """Candidate zeta visible in gates t: from 1/t_last to a little beyond 1/t_first.
+
+    Relaxations slower than 1/t_last look like an offset in the decay and add an almost
+    constant real part to the spectrum. They are excluded from point estimates by
+    default; `extend_slow` adds them back for conservative uncertainty.
+    """
     t = axis(t_s, "t")
-    return relaxation_grid(np.array([1/t[-1], 1/t[0]]), per_decade=per_decade,
-                           extend_decades=extend_decades)
+    if t.size < 2:
+        raise ValueError("at least two gates required")
+    lo, hi = -np.log10(t[-1])-extend_slow, -np.log10(t[0])+extend_decades
+    return np.logspace(lo, hi, max(2, int(np.ceil((hi-lo)*per_decade))+1))
 
 
 def fd_kernel(omega, zeta):
@@ -192,10 +199,11 @@ class TensorDSRF:
 # ---------------------------------------------------------------- NNLS core
 
 def _solve(a, b, ridge, signed):
-    """min |a x - b|^2 + ridge |D x|^2, x >= 0 except the columns in `signed`.
+    """min |a x - b|^2 + ridge d^2 |x|^2, x >= 0 except the columns in `signed`.
 
-    D scales each coefficient by its column norm, so the penalty does not depend
-    on column units. A signed column is split into +/- parts.
+    d is the largest column norm, so `ridge` is dimensionless and the penalty acts on
+    the physical coefficients. Barely visible relaxations (small columns) are then
+    held small instead of growing to fit noise. A signed column is split into +/-.
     """
     norm = np.linalg.norm(a, axis=0)
     ok = norm > 1e-12*np.max(norm)
@@ -208,7 +216,7 @@ def _solve(a, b, ridge, signed):
     big = np.hstack(cols)
     if ridge > 0:
         n = g.shape[1]
-        eye = np.eye(n)
+        eye = np.diag(np.max(norm)/norm[ok])
         pen = np.sqrt(ridge)*np.hstack([eye, -eye[:, sg]])
         big = np.vstack([big, pen])
         rhs = np.r_[b, np.zeros(n)]
@@ -227,8 +235,7 @@ def _dof(a, x, ridge):
     act = np.abs(x) > 0
     if not act.any():
         return 0.0
-    g = a[:, act]
-    g = g/np.linalg.norm(g, axis=0)
+    g = a[:, act]/np.max(np.linalg.norm(a, axis=0))
     s = np.linalg.svd(g, compute_uv=False)
     return float(np.sum(s**2/(s**2+ridge))) if ridge > 0 else float(np.sum(s > s[0]*1e-12))
 
@@ -305,7 +312,8 @@ def _refined(once, zeta, refine):
     if type(refine) is not int or not 0 <= refine <= 8:
         raise ValueError("refine must be 0 to 8")
     fit = once(zeta)
-    for _ in range(refine):
+    # A ridge solution is spread over the grid, so there is no pole to zoom into.
+    for _ in range(refine if fit.diagnostics["ridge"] == 0 else 0):
         new = once(refine_grid(fit.zeta, fit.c))
         if new.diagnostics["relative_residual"] > fit.diagnostics["relative_residual"]*1.001:
             break
@@ -352,8 +360,6 @@ def _fit_fd_once(w, y, z, sigma, ridge, dc_limit, allow_negative):
     if s is not None:
         row = np.r_[s, s]
         ar, br = ar/row[:, None], br/row
-    # The ridge acts on column-normalised coefficients, so it is compared with
-    # the unit-norm data below.
     bn = np.linalg.norm(br)
     r, rule = _choose_ridge(ar, br, signed, ridge, s is not None)
     x, ok = _solve(ar, br, r, signed)
@@ -497,19 +503,21 @@ def _psd(c):
     return (q*np.maximum(v, 0)[..., None, :])@np.swapaxes(q, -1, -2)
 
 
-def _fit_tensor(kernels, target, *, free_column, iterations, tolerance, ridge):
-    """FISTA for min sum_r |sum_k A_rk C_k - Y_r|_F^2 with C_k PSD.
+def _fit_tensor(kernels, target, *, free_column, iterations, tolerance, penalty, start=None):
+    """FISTA for min sum_r |sum_k A_rk C_k - Y_r|_F^2 + sum penalty_k |C_k|_F^2, C_k PSD.
 
-    kernels: (R, K) real, column-normalised here. target: (R, 3, 3).
+    Columns are normalised together with their penalty, the diagonal preconditioner.
     """
     norm = np.linalg.norm(kernels, axis=0)
     ok = norm > 1e-12*norm.max()
-    a = kernels[:, ok]/norm[ok]
+    a = kernels[:, ok]
+    g = a.T@a+np.diag(np.asarray(penalty, float)[ok]+1e-13*norm[ok]**2)
+    scale = np.sqrt(np.diag(g))
+    g = g/scale[:, None]/scale[None]
     free = free_column[ok]
-    g = a.T@a+ridge*np.eye(a.shape[1])
-    h = np.einsum("rk,rij->kij", a, target)
+    h = np.einsum("rk,rij->kij", a, target)/scale[:, None, None]
     step = 1/np.linalg.eigvalsh(g)[-1]
-    x = np.zeros((a.shape[1], 3, 3))
+    x = np.zeros((a.shape[1], 3, 3)) if start is None else start[ok]*scale[:, None, None]
     y, tk = x, 1.0
     it = 0
     for it in range(1, iterations+1):
@@ -525,19 +533,69 @@ def _fit_tensor(kernels, target, *, free_column, iterations, tolerance, ridge):
             y2 = new+(tk-1)/t2*move
         done = np.linalg.norm(move) <= tolerance*max(np.linalg.norm(new), 1e-30)
         x, y, tk = new, y2, t2
-        if done and it > 50:
+        if done and it > 20:
             break
     out = np.zeros((kernels.shape[1], 3, 3))
-    out[ok] = x/norm[ok][:, None, None]
+    out[ok] = x/scale[:, None, None]
     return out, it, ok
 
 
-def fit_tensor_fd(omega, tensors, *, zeta=None, sigma=None, ridge=1e-10, dc_limit=None,
-                  iterations=20000, tolerance=1e-9):
+def skin_effect_penalty(zeta, C, band, *, kappa=3.0):
+    """Ridge weights from the physical fall-off of fast relaxations.
+
+    Conducting bodies approach their high-frequency limit as 1/sqrt(w), so the
+    relaxation amplitude per log interval falls as zeta^(-1/2) (exactly so for a
+    sphere). Each term gets a zero-mean Gaussian prior of kappa times that profile,
+    whose level is set by the terms inside the observed band. Returned in units of
+    1/C^2, to be used with rows whitened by sigma.
+    """
+    z = axis(zeta, "zeta")
+    size = np.linalg.norm(np.asarray(C, float), axis=(1, 2))
+    shape = z**-0.5*np.gradient(np.log(z))
+    inside = (z >= band[0]) & (z <= band[1])
+    if not inside.any():
+        inside = np.ones(len(z), bool)
+    level = size[inside].sum()/shape[inside].sum()
+    if level <= 0:
+        raise ValueError("no in-band relaxation amplitude")
+    return 1/(kappa*level*shape)**2
+
+
+def _run_tensor(ar, yr, free, ridge, sigma, iterations, tolerance, zeta, band, penalty):
+    """ridge: None, "prior" or a dimensionless number; penalty overrides it."""
+    kw = dict(free_column=free, tolerance=tolerance)
+    top = np.max(np.linalg.norm(ar, axis=0))
+    if penalty is not None:
+        x, its, ok = _fit_tensor(ar, yr, penalty=penalty, iterations=iterations, **kw)
+        return x, its, ok, "fixed_penalty", np.asarray(penalty, float)
+    if ridge is None:
+        ridge = "prior" if sigma is not None else 1e-12
+    if ridge != "prior":
+        r = float(ridge)
+        if not np.isfinite(r) or r < 0:
+            raise ValueError("ridge must be nonnegative")
+        pen = np.where(free, 0.0, r*top**2)
+        x, its, ok = _fit_tensor(ar, yr, penalty=pen, iterations=iterations, **kw)
+        return x, its, ok, r, pen
+    if sigma is None:
+        raise ValueError("the skin-effect prior needs sigma")
+    pen = np.where(free, 0.0, 1e-5*top**2)
+    x = None
+    for k in range(3):
+        x, its, ok = _fit_tensor(ar, yr, penalty=pen, iterations=800 if k < 2 else iterations, start=x, **kw)
+        if k < 2:
+            pen = np.zeros(len(free))
+            pen[~free] = skin_effect_penalty(zeta, x[~free], band)
+    return x, its, ok, "prior", pen
+
+
+def fit_tensor_fd(omega, tensors, *, zeta=None, sigma=None, ridge=None, dc_limit=None,
+                  iterations=6000, tolerance=1e-8, penalty=None):
     """Joint tensor DSRF. No common-eigenvector assumption is made.
 
     dc_limit: None (C0 free symmetric), 0, or a 3x3 magnetostatic tensor.
-    sigma: scalar or per-frequency component sigma.
+    sigma: scalar or per-frequency component sigma. ridge: None picks the skin-effect
+    prior when sigma is known and a negligible value otherwise.
     """
     w = axis(omega, "omega")
     m = np.asarray(tensors, complex)
@@ -569,8 +627,7 @@ def fit_tensor_fd(omega, tensors, *, zeta=None, sigma=None, ridge=1e-10, dc_limi
             raise ValueError("positive sigma required")
         row = np.r_[s, s]
         ar, yr = ar/row[:, None], yr/row[:, None, None]
-    x, its, ok = _fit_tensor(ar, yr, free_column=free, iterations=iterations,
-                             tolerance=tolerance, ridge=ridge)
+    x, its, ok, used, pen = _run_tensor(ar, yr, free, ridge, sigma, iterations, tolerance, z, (w[0], w[-1]), penalty)
     if dc_limit is None:
         c0, c = x[0]*scale, x[1:]*scale
     else:
@@ -578,14 +635,16 @@ def fit_tensor_fd(omega, tensors, *, zeta=None, sigma=None, ridge=1e-10, dc_limi
         c0 = dc-c.sum(0)
     res = np.einsum("rk,kij->rij", ar, x)-yr
     diag = {"relative_residual": float(np.linalg.norm(res)/np.linalg.norm(yr)),
-            "iterations": its, "converged": its < iterations, "ridge": ridge,
+            "iterations": its, "converged": its < iterations, "ridge": used,
+            "penalty": pen,
             "excluded_columns": int(np.sum(~ok)),
+            "chi2_per_row": float(np.sum(res**2)/(6*len(res))) if sigma is not None else None,
             "active_terms": int(np.sum(np.trace(c, axis1=1, axis2=2) > 1e-9*scale))}
     return TensorDSRF(z, c, c0, (float(w[0]), float(w[-1])), "fd", diag)
 
 
-def fit_tensor_td(t_s, tensors, *, zeta=None, sigma=None, ridge=1e-10, weight=None,
-                  dc_limit=None, iterations=20000, tolerance=1e-9, edges=None):
+def fit_tensor_td(t_s, tensors, *, zeta=None, sigma=None, ridge=None, weight=None,
+                  dc_limit=None, iterations=6000, tolerance=1e-8, edges=None, penalty=None):
     """Joint tensor DSRF of off-time data M(t), optional finite-pulse weight."""
     t = axis(t_s, "t")
     m = np.asarray(tensors, float)
@@ -603,8 +662,8 @@ def fit_tensor_td(t_s, tensors, *, zeta=None, sigma=None, ridge=1e-10, weight=No
         if not np.all(np.isfinite(s) & (s > 0)):
             raise ValueError("positive sigma required")
         a, y = a/s[:, None], y/s[:, None, None]
-    x, its, ok = _fit_tensor(a, y, free_column=np.zeros(len(z), bool), iterations=iterations,
-                             tolerance=tolerance, ridge=ridge)
+    x, its, ok, used, pen = _run_tensor(a, y, np.zeros(len(z), bool), ridge, sigma, iterations, tolerance, z,
+                                        (1/t[-1], 1/t[0]), penalty)
     c = x*scale
     c0 = None
     if dc_limit is not None:
@@ -612,9 +671,44 @@ def fit_tensor_td(t_s, tensors, *, zeta=None, sigma=None, ridge=1e-10, weight=No
         c0 = dc-c.sum(0)
     res = np.einsum("rk,kij->rij", a, x)-y
     diag = {"relative_residual": float(np.linalg.norm(res)/np.linalg.norm(y)),
-            "iterations": its, "converged": its < iterations, "ridge": ridge,
-            "excluded_columns": int(np.sum(~ok)), "c0_identified_by_data": False}
+            "iterations": its, "converged": its < iterations, "ridge": used,
+            "penalty": pen,
+            "excluded_columns": int(np.sum(~ok)), "c0_identified_by_data": False,
+            "chi2_per_row": float(np.sum(res**2)/(6*len(res))) if sigma is not None else None}
     return TensorDSRF(z, c, c0, (float(1/t[-1]), float(1/t[0])), "td", diag)
+
+
+def tensor_draws(fit, axis_values, tensors, component_std, *, domain, dc_limit=None, weight=None,
+                 edges=None, n=16, seed=0):
+    """Bootstrap copies of a tensor DSRF: same grid, same ridge, perturbed data.
+
+    Each draw adds Gaussian noise of the stated component std. Returns C draws
+    (n, K, 3, 3) and C0 draws (n, 3, 3) or None. Covers noise only.
+    """
+    if fit.diagnostics.get("route") == "common_frame":
+        raise ValueError("draws are defined for the tensor route")
+    rng = np.random.default_rng(seed)
+    m = np.asarray(tensors)
+    s = np.asarray(component_std, float)
+    sig = s.mean(1)
+    pen, ref = fit.diagnostics["penalty"], np.max(np.abs(m))
+    out, out0 = [], []
+    for _ in range(n):
+        e = rng.normal(size=s.shape)*s
+        if np.iscomplexobj(m):
+            e = e+1j*rng.normal(size=s.shape)*s
+        # Penalties are stored in units of the fit's internal data scale.
+        new = np.max(np.abs(m+unpack(e)))
+        kw = dict(zeta=fit.zeta, sigma=sig, penalty=pen*(new/ref)**2, dc_limit=dc_limit, iterations=800,
+                  tolerance=1e-5)
+        if domain == "fd":
+            q = fit_tensor_fd(axis_values, m+unpack(e), **kw)
+        else:
+            q = fit_tensor_td(axis_values, m+unpack(e), weight=weight, edges=edges, **kw)
+        out.append(q.C)
+        if q.C0 is not None:
+            out0.append(q.C0)
+    return np.asarray(out), (np.asarray(out0) if out0 else None)
 
 
 # ---------------------------------------------------------------- eigen checks
@@ -759,5 +853,5 @@ def rotate_frame(tensors, frame):
 
 __all__ = ["DSRF", "TensorDSRF", "relaxation_grid", "refine_grid", "time_grid_to_zeta", "fd_kernel", "td_kernel",
            "fit_fd", "fit_td", "fd_to_td", "td_to_fd", "bootstrap", "identifiability",
-           "fit_tensor_fd", "fit_tensor_td", "fit_common_frame_fd", "joint_diagonalise", "eigen_report", "rotate_frame",
+           "fit_tensor_fd", "fit_tensor_td", "tensor_draws", "fit_common_frame_fd", "joint_diagonalise", "eigen_report", "rotate_frame",
            "pack", "unpack"]

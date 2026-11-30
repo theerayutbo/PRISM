@@ -21,7 +21,7 @@ from scipy.spatial.transform import Rotation
 
 from .coil_models import ProbeGeometry
 from .conventions import pack, positive, unpack
-from .dsrf import eigen_report, fit_tensor_td
+from .dsrf import eigen_report, fit_tensor_td, tensor_draws
 from .physics import MU0
 
 
@@ -309,22 +309,34 @@ def rx_pole_factor(zeta, pole_hz, order=2):
 
 
 def relaxation_model(center_s, edges_s, tensors, *, factor, sigma=None, rx_pole_hz=None,
-                     rx_order=2, dc_limit=None, per_decade=8, iterations=8000):
+                     rx_order=2, dc_limit=None, per_decade=8, iterations=6000, component_std=None, draws=0):
     """Tensor DSRF of gated M_eff(t), undoing the pulse factor and the RX poles.
 
     factor: callable zeta -> finite-pulse factor from measured current.
-    Returns a TensorDSRF whose td() is the ideal step-off response.
+    Returns a TensorDSRF whose td() is the ideal step-off response. With `draws` > 0
+    and `component_std`, also returns (zeta, C draws) from a bootstrap.
     """
     from .dsrf import time_grid_to_zeta
-    z = time_grid_to_zeta(center_s, per_decade=per_decade)
-    if rx_pole_hz is not None:
-        z = z[z < 0.5*2*np.pi*rx_pole_hz]
+
+    def grid(slow):
+        z = time_grid_to_zeta(center_s, per_decade=per_decade, extend_slow=slow)
+        return z if rx_pole_hz is None else z[z < 0.5*2*np.pi*rx_pole_hz]
 
     def weight(q):
         f = np.asarray(factor(q), float)
         return f if rx_pole_hz is None else f*rx_pole_factor(q, rx_pole_hz, rx_order)
-    return fit_tensor_td(center_s, tensors, zeta=z, sigma=sigma, weight=weight, edges=edges_s,
-                         dc_limit=dc_limit, iterations=iterations)
+
+    def fit(z):
+        return fit_tensor_td(center_s, tensors, zeta=z, sigma=sigma, weight=weight, edges=edges_s,
+                             dc_limit=dc_limit, iterations=iterations)
+    model = fit(grid(0.0))
+    if not draws:
+        return model
+    # The bootstrap lets relaxations slower than the last gate back in, because the
+    # data cannot exclude them. The spread is therefore wider than the point fit.
+    wide = fit(grid(0.3))
+    c, _ = tensor_draws(wide, center_s, tensors, component_std, domain="td", weight=weight, edges=edges_s, n=draws)
+    return model, (wide.zeta, c)
 
 
 def invert(data, probe, *, position_m=None, bounds=None, method="tensor", max_condition=1e4,

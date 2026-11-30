@@ -15,12 +15,12 @@ import numpy as np
 from . import chirp, multisine, stepped_sine
 from .coil_models import ProbeGeometry
 from .conventions import PHASOR, axis, nrmse_percent, pack
-from .dsrf import TensorDSRF, eigen_report, fit_common_frame_fd, fit_tensor_fd, rotate_frame
+from .dsrf import TensorDSRF, eigen_report, fit_common_frame_fd, fit_tensor_fd, rotate_frame, tensor_draws
 from .fd_inversion import apply_calibration, invert_spectrum, stack, subtract
 from .fem_reference import FEMSweep
 from .simulate import Bench, bipolar_pulse_current
 from .td_mpt import assemble, invert, relaxation_model
-from .td_signal import apply_gates, extract, log_gates
+from .td_signal import apply_gates, extract, log_gates, measured_pulse
 
 METHODS = ("FD-MPT", "TD-MPT", "MS-MPT", "CH-MPT", "FEM-MPT")
 
@@ -40,6 +40,7 @@ class MPTResult:
     quality: dict = field(default_factory=dict)
     model: TensorDSRF | None = None
     dc_limit: np.ndarray | None = None
+    draws: tuple | None = None               # bootstrap (zeta, C copies), noise only
     physical_accuracy_validated: bool = False
 
     def __post_init__(self):
@@ -159,8 +160,8 @@ class Excitation:
     """What was played. `design` is method specific.
 
     FD-MPT: list of stepped_sine.Tone. MS-MPT: MultisineDesign. CH-MPT: ChirpDesign
-    plus analysis_hz. TD-MPT: dict(current=SampledCurrent single pulse ending at 0,
-    half_samples, gates (start, stop, count), holdoff_s, rx_pole_hz, rx_order).
+    plus analysis_hz. TD-MPT: dict(current=SampledCurrent single pulse ending at 0, or
+    "measured" to take it from the recorded current channel, half_samples, gates (start, stop, count), holdoff_s, rx_pole_hz, rx_order).
     """
     method: str
     design: object
@@ -202,11 +203,12 @@ def _fd_rows(scan, ex, settle, saturation_v):
 
 def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, dc_limit=None,
             settle_periods=1, saturation_v=None, frame_id="table", provenance=None, max_condition=1e4,
-            method="tensor", fit_relaxations=True):
+            method="tensor", fit_relaxations=True, bootstrap=16):
     """Raw captures to MPTResult. `calibration` maps Hz to complex RX factor (FD family).
 
     dc_limit (0 for nonmagnetic, or a 3x3 tensor) is an assumption supplied by the
-    caller. Without it a TD result has no absolute spectrum.
+    caller. Without it a TD result has no absolute spectrum. `bootstrap` is the number
+    of noise draws behind converted uncertainties.
     """
     if not isinstance(probe, ProbeGeometry) or not scan:
         raise ValueError("probe and at least one capture required")
@@ -215,7 +217,7 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
     dc = None if dc_limit is None else (np.zeros((3, 3)) if np.isscalar(dc_limit) else np.asarray(dc_limit, float))
     if ex.method == "TD-MPT":
         return _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition,
-                           method, calibration)
+                           method, calibration, bootstrap)
     rows, evidence, conf = _fd_rows(scan, ex, settle_periods, saturation_v)
     spec = stack(rows, confidence=conf)
     spec = apply_calibration(spec, calibration) if calibration is not None else spec
@@ -223,24 +225,26 @@ def process(scan, ex, probe, *, position_m=None, bounds=None, calibration=None, 
     ok = out["solved"]
     if not ok.any():
         raise ValueError(f"tensor not observable at any frequency: {sorted(set(out['status']))}")
-    model = None
+    model = draws = None
     if fit_relaxations and ok.sum() >= 4:
-        model = fit_tensor_fd(2*np.pi*out["frequency_hz"][ok], out["tensors"][ok], dc_limit=dc_limit,
-                              sigma=out["component_std"][ok].mean(1), iterations=6000)
+        w, m, cs = 2*np.pi*out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok]
+        model = fit_tensor_fd(w, m, dc_limit=dc_limit, sigma=cs.mean(1))
+        draws = (model.zeta, tensor_draws(model, w, m, cs, domain="fd", dc_limit=dc_limit, n=bootstrap)[0])
     return MPTResult(ex.method, "fd", out["frequency_hz"][ok], out["tensors"][ok], out["component_std"][ok],
                      frame_id, {"rx_calibrated": calibration is not None},
                      prov, {"status": list(np.array(out["status"])), "rank": out["rank"], "condition": out["condition"],
                             "normalized_rms": out["normalized_rms"], "unsolved_hz": out["frequency_hz"][~ok],
                             "position_m": out["position_m"], "position_known": out["position_known"],
                             "position_identifiable": None if out["location"] is None else out["location"]["identifiable"],
-                            "signal_evidence": evidence, "confidence": out["confidence"]}, model, dc)
+                            "signal_evidence": evidence, "confidence": out["confidence"]}, model, dc, draws)
 
 
-def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition, method, calibration):
+def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id, prov, max_condition, method, calibration,
+                bootstrap):
     d = ex.design
     half = int(d["half_samples"])
     start, stop, count = d["gates"]
-    gates, ref, diag = [], [], []
+    gates, ref, diag, trs = [], [], [], []
     for cap in scan:
         tr = extract(cap.sample, half_samples=half, saturation_v=np.inf if saturation_v is None else saturation_v,
                      holdoff_s=d["holdoff_s"], air=cap.air, air_after=cap.air_after,
@@ -248,16 +252,19 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
         gates.append(apply_gates(tr, log_gates(start, stop, count)))
         ref.append(tr.reference_a)
         diag.append(tr.diagnostics)
+        trs.append(tr)
     data = assemble(gates, [c.pose for c in scan], ref)
     out = invert(data, probe, position_m=position_m, bounds=bounds, max_condition=max_condition, method=method)
-    pulse = d["current"]
+    measured = isinstance(d["current"], str) and d["current"] == "measured"
+    pulse = measured_pulse(trs) if measured else d["current"]
     period = 2*half/scan[0].sample.sample_rate_hz
 
     def factor(q):
         return pulse.factor(q, t_zero_s=0.)/(1+np.exp(-np.minimum(q*period/2, 700)))
     rx_pole = d.get("rx_pole_hz")
-    model = relaxation_model(data.center_s, data.edges_s, out["tensors"], factor=factor, rx_pole_hz=rx_pole,
-                             rx_order=d.get("rx_order", 2), sigma=out["component_std"].mean(1))
+    model, draws = relaxation_model(data.center_s, data.edges_s, out["tensors"], factor=factor, rx_pole_hz=rx_pole,
+                                    rx_order=d.get("rx_order", 2), sigma=out["component_std"].mean(1),
+                                    component_std=out["component_std"], draws=bootstrap)
     if dc is not None:
         model = replace(model, C0=dc-model.C.sum(0))
     step = model.td(data.center_s)
@@ -266,17 +273,20 @@ def _process_td(scan, ex, probe, position_m, bounds, dc, saturation_v, frame_id,
     pulsed = model.td(data.center_s, weight=w)
     amp = np.linalg.norm(step, axis=(1, 2))/np.maximum(np.linalg.norm(pulsed, axis=(1, 2)), 1e-300)
     loc = out["location"]
-    return MPTResult("TD-MPT", "td", data.center_s, step, out["component_std"]*amp[:, None], frame_id,
+    spread = np.array([pack(replace(model, zeta=draws[0], C=c).td(data.center_s)) for c in draws[1]])
+    std = np.maximum(spread.std(0, ddof=1), 1e-30)
+    return MPTResult("TD-MPT", "td", data.center_s, step, std, frame_id,
                      {"rx_calibrated": calibration is not None or rx_pole is not None,
-                      "current": "measured or supplied coil current"},
+                      "current": "measured" if measured else "supplied coil current"},
                      prov, {"rank": out["linear"]["rank"], "condition": out["linear"]["condition"],
                             "normalized_rms": out["linear"]["normalized_rms"], "position_m": out["position_m"],
                             "position_known": out["position_known"],
                             "position_identifiable": None if loc is None else loc["identifiable"],
                             "pulse_amplification": amp, "transient": diag,
                             "relaxation_fit_residual": model.diagnostics["relative_residual"],
-                            "std_note": "noise and position terms scaled by the pulse correction; model error excluded"},
-                     model, dc)
+                            "ridge": model.diagnostics["ridge"], "chi2_per_row": model.diagnostics["chi2_per_row"],
+                      "std_note": "bootstrap of gate noise through the pulse-corrected fit; model error excluded"},
+                     model, dc, draws)
 
 
 def from_fem(sweep, *, frame_id="object"):
@@ -330,9 +340,32 @@ def to_td(result, t_s, *, factor=None):
     """Step-off decay (or pulse response when a factor is given) with a support mask."""
     t = axis(t_s, "t")
     lo, hi = result.band
+    ok = (t >= 1/hi*(1-1e-9)) & (t <= 1/lo*(1+1e-9))
+    if result.domain == "td" and factor is None and len(t) == len(result.axis) and np.allclose(t, result.axis, rtol=1e-9):
+        return result.tensors, ok
     m = _model(result)
     weight = None if factor is None else np.asarray(factor(m.zeta), float)
-    return m.td(t, weight), (t >= 1/hi*(1-1e-9)) & (t <= 1/lo*(1+1e-9))
+    return m.td(t, weight), ok
+
+
+def converted_std(result, ax, *, domain):
+    """Noise-only component std after conversion, from the bootstrap draws. None if absent."""
+    if result.draws is None or result.model is None:
+        return None
+    ax = axis(ax, "axis")
+    rows = []
+    z, copies = result.draws
+    for c in copies:
+        if domain == "td":
+            rows.append(pack(replace(result.model, zeta=z, C=c).td(ax)))
+        else:
+            if result.dc_limit is None:
+                return None
+            rows.append(pack(replace(result.model, zeta=z, C=c, C0=result.dc_limit-c.sum(0)).fd(2*np.pi*ax)))
+    d = np.asarray(rows)
+    if np.iscomplexobj(d):
+        return np.sqrt((d.real.var(0, ddof=1)+d.imag.var(0, ddof=1))/2)
+    return d.std(0, ddof=1)
 
 
 def compare(measured, reference, *, domain, points=24, align="none", threshold=.01):

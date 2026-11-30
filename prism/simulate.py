@@ -103,6 +103,8 @@ class Bench:
         (band-limited), driven through `pair` with object loading.
         kind "current": `source` is a periodic SampledCurrent covering one period.
         obj: callable omega -> (N,3,3) tensor in the table frame, or None for air.
+        r_obj: (3,) centre, or (Q,3) equally weighted points. Several points emulate an
+        extended object in a non-uniform field, which the dipole inverse cannot know.
         """
         f = self.front
         fs = f.sample_rate_hz
@@ -121,8 +123,14 @@ class Bench:
         os = f.oversample
         m = n*os
         w = 2*np.pi*np.fft.rfftfreq(m, 1/(fs*os))
-        htx, hrx = self.probe.fields(np.asarray(r_obj, float), pose[None])
-        htx, hrx = htx[0], hrx[0]
+        points = np.atleast_2d(np.asarray(r_obj, float))
+        fields = [self.probe.fields(r, pose[None]) for r in points]
+        htx = np.stack([v[0][0] for v in fields])          # (Q,3)
+        hrx = np.stack([v[1][0] for v in fields])          # (Q,C,3)
+        q_weight = 1/len(points)
+
+        def couple(a, b):
+            return sum(coupling(x, y, tensor) for x, y in zip(a, b))*q_weight
         tensor = np.zeros((len(w), 3, 3), complex)
         if obj is not None:
             # DC is irrelevant: the RX signal is proportional to j w M.
@@ -135,7 +143,7 @@ class Bench:
             if n % 2 == 0:
                 base[-1] = 0
             spec[:len(base)] = base
-            current = spec*self.pair.solve(w, d_tx=coupling(htx, htx, tensor))["current_a_per_v"]
+            current = spec*self.pair.solve(w, d_tx=couple(htx, htx))["current_a_per_v"]
             cur = np.fft.irfft(current, m)
         else:
             grid = source.t_s[0]+np.arange(m)/(fs*os)
@@ -149,7 +157,7 @@ class Bench:
         air_shift = self.pose_coupling_h_per_m*pose[0, 3]
         rx = []
         for c in range(self.probe.channels):
-            z = -1j*w*(self.mutual_h[c]+air_shift+coupling(hrx[c], htx, tensor))
+            z = -1j*w*(self.mutual_h[c]+air_shift+couple(hrx[:, c], htx))
             rx.append(np.fft.irfft(z*chain*current, m))
         # Sampling: optional clock error is applied by resampling a periodic record.
         idx = np.arange(periods*n, dtype=float)*os*(1+f.clock_ppm*1e-6)

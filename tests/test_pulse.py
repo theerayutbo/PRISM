@@ -236,5 +236,6 @@ def test_invalid_circuits_rejected():
 def test_time_grid_is_used_by_default():
     t = np.logspace(-5, -3, 10)
     z = time_grid_to_zeta(t)
-    assert z[0] < 1/t[-1] and z[-1] > 1/t[0]
+    assert np.isclose(z[0], 1/t[-1]) and z[-1] > 1/t[0]
+    assert time_grid_to_zeta(t, extend_slow=.3)[0] < .6/t[-1]
     assert isinstance(DSRF(z, np.zeros_like(z), None, (1, 2), "td"), DSRF)

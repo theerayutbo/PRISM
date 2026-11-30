@@ -133,6 +133,16 @@ def test_reported_uncertainty_is_consistent_when_field_model_is_exact():
     assert .6 < c["normalized_error_rms"] < 1.8
 
 
+def test_measured_current_replaces_supplied_pulse(results):
+    ex = excitations()["TD-MPT"]
+    b = Bench(FORWARD, Front(noise_v_per_rthz=5e-9, rx_gain=20., current_noise_a=1e-3), None, (3e-6,))
+    scan = simulate_scan(b, ex, OBJ.fd, POS, POSES, periods=32, seed=3)
+    meas = Excitation("TD-MPT", dict(ex.design, current="measured"))
+    r = process(scan, meas, INVERSE, position_m=POS, dc_limit=0, saturation_v=.99)
+    c = compare(r, results["TD-MPT"], domain="td")
+    assert r.calibration["current"] == "measured" and c["median_relative_tensor_error"] < .02
+
+
 def test_unknown_position_route(results):
     r = run("MS-MPT", position_m=None, bounds=((-.03, -.03, -.05), (.03, .03, .005)))
     assert r.quality["position_identifiable"] and np.linalg.norm(r.quality["position_m"]-POS) < 1e-3
