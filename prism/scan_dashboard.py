@@ -1,5 +1,6 @@
 """Local fingerprint-style scan dashboard: synthetic demo or recorded replay.
 
+`--unified` adds the multi-waveform view at /unified, driven by a synthetic session.
 No hardware activation, no remote endpoints and no live timing claims.
 """
 import argparse
@@ -7,12 +8,14 @@ import json
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import time
+from urllib.parse import parse_qs,urlsplit
 
 import numpy as np
 
 from .scan_monitor import ScanMonitor
 from .adaptive_frequency import FrequencyScheduler
 from .reference_bank import load_bank
+from .unified_page import HTML as UNIFIED_HTML
 
 
 def demo_rows(frequencies):
@@ -106,6 +109,10 @@ def main():
     p.add_argument("--require-reference",action="store_true")
     p.add_argument("--frequencies",nargs="+",type=int,default=[100000,1000000,13560000])
     p.add_argument("--port",type=int,default=8765)
+    p.add_argument("--unified",action="store_true",help="Serve the unified MPT view at /unified (synthetic session)")
+    p.add_argument("--unified-waveform",choices=["sine","pulse","multisine","chirp","auto"],default="auto")
+    p.add_argument("--unified-object",default="synthetic_anisotropic")
+    p.add_argument("--mpt-calculator",help="MPT-Calculator checkout, enables --unified-object fem_dualbar")
     args=p.parse_args()
     mode="replay" if args.replay else "mock"
     session_dir=Path(args.session_dir).resolve() if args.session_dir else None
@@ -128,10 +135,29 @@ def main():
         rows=iter(())
     exhausted=False
     last=0.0
+    runner=None
+    if args.unified:
+        from .unified_session import SessionRunner
+        runner=SessionRunner(waveform=args.unified_waveform,object_name=args.unified_object,
+                             fem_root=args.mpt_calculator).start()
     class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            url=urlsplit(self.path)
+            # Custom header: a cross-site form cannot set it, so it cannot restart the session.
+            if runner is None or url.path!="/unified/select" or self.headers.get("X-PRISM")!="1":
+                self.send_error(404);return
+            try:
+                runner.select(parse_qs(url.query).get("waveform",[""])[0])
+            except ValueError:
+                self.send_error(400);return
+            self.send_response(204);self.end_headers()
         def do_GET(self):
             nonlocal exhausted,last,offset
-            if self.path=="/":
+            if self.path=="/unified" and runner is not None:
+                body=UNIFIED_HTML.encode();typ="text/html; charset=utf-8"
+            elif self.path=="/unified/state" and runner is not None:
+                body=json.dumps(runner.state(),allow_nan=False).encode();typ="application/json"
+            elif self.path=="/":
                 body=HTML.encode();typ="text/html; charset=utf-8"
             elif self.path=="/state" and session_dir is not None:
                 state_path=session_dir/"state.json"
@@ -199,7 +225,7 @@ def main():
         def log_message(self,*args):
             pass
     with HTTPServer(("127.0.0.1",args.port),Handler) as server:
-        print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}")
+        print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}{'/unified' if runner else ''}",flush=True)
         server.serve_forever()
 
 
