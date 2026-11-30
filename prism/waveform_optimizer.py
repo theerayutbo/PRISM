@@ -15,12 +15,14 @@ import time as _time
 import numpy as np
 from scipy.stats import norm
 
+from .identifiability import Limits, recommend as recommend_measurements
 from .multisine import design as multisine_design
-from .waveform_model import (Candidate, KINDS, Scene, discriminability, discriminability_of, information,
-                             positive_weights, predict, prior_covariance)
+from .waveform_model import (Candidate, KINDS, Scene, absolute_half_width, discriminability, discriminability_of,
+                             information, positive_weights, predict, predicted_assessment, prior_covariance)
 
 DEFAULT_WEIGHTS = {"information": 1.0, "accuracy": 1.0, "discriminability": 1.0, "time": 0.5,
-                   "energy": 0.25, "crest": 0.1}
+                   "energy": 0.25, "crest": 0.1, "identifiability": 1.0}
+IDENTIFIABILITY_TARGET = 0.1
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,9 @@ def score(scene, candidate, prior, *, weights=None, info=None):
     """Scalar utility with every term reported separately.
 
     utility = wi*IG/100 - wa*log10(err/0.01) + wd*log10(1+d/5) - wt*t/tmax - we*E/Emax - wc*crest/cmax
+              - wh*log10(max(h/0.1, 1))   only if the scene states an object prior
+    h is the relative half width of Re M for the slowest object the prior allows, so a
+    waveform that leaves slow relaxations unresolved is penalised by what that costs.
     The scales are fixed constants so that utilities are comparable across calls.
     Infeasible candidates get -10 - (number of violations).
     """
@@ -50,7 +55,11 @@ def score(scene, candidate, prior, *, weights=None, info=None):
              "discriminability": w["discriminability"]*np.log10(1+d["min_distance"]/5),
              "time": -w["time"]*p.time_s/c.max_time_s, "energy": -w["energy"]*p.energy_j/c.max_energy_j,
              "crest": -w["crest"]*p.crest/c.max_crest if p.domain == "fd" else 0.0}
-    m = {"information_gain_nats": i["information_gain_nats"],
+    half = None
+    if scene.object_prior is not None and w["identifiability"] > 0:
+        half = absolute_half_width(scene, [(p, scene.poses)])
+        terms["identifiability"] = -w["identifiability"]*np.log10(max(half/IDENTIFIABILITY_TARGET, 1.0))
+    m = {"absolute_relative_half_width": half, "information_gain_nats": i["information_gain_nats"],
          "expected_relative_error": i["expected_relative_error"],
          "constrained_directions": i["constrained_directions"],
          "min_material_distance": d["min_distance"], "mean_material_distance": d["mean_distance"],
@@ -91,9 +100,13 @@ def decode(scene, kind, x):
                                 "amplitude_v": logmap(u[3], c.max_drive_v/30, c.max_drive_v),
                                 "periods": int(round(logmap(u[4], 3, 64))),
                                 "chirp_kind": "log" if u[5] < .5 else "linear"})
-    return Candidate(kind, {"width_s": logmap(u[0], 5e-6, 3e-4), "drive_v": logmap(u[1], .1, c.pulse_drive_v),
+    # Slow relaxations need longer pulses and windows; only offered when a prior says how slow.
+    long = scene.object_prior is not None
+    sizes = (2048, 4096, 8192, 16384, 32768, 65536) if long else (2048, 4096, 8192)
+    return Candidate(kind, {"width_s": logmap(u[0], 5e-6, 5e-3 if long else 3e-4),
+                            "drive_v": logmap(u[1], .1, c.pulse_drive_v),
                             "periods": int(round(logmap(u[2], 3, 256))),
-                            "samples": (2048, 4096, 8192)[min(int(u[3]*3), 2)]})
+                            "samples": sizes[min(int(u[3]*len(sizes)), len(sizes)-1)]})
 
 
 class _Evaluator:
@@ -392,6 +405,54 @@ class AdaptivePlanner:
         self.energy_j += p.energy_j
         self.log.append({"kind": candidate.kind, "time_s": p.time_s})
 
+    def identifiability(self):
+        """Predicted at best by the waveforms used so far, or None before the first one."""
+        if not self.segments:
+            return None
+        key = tuple((id(p), len(q)) for p, q in self.segments)
+        if getattr(self, "_ident_key", None) != key:
+            a = predicted_assessment(self.scene, self.segments)
+            self._assessment = a
+            # A spectrum is identified where it was measured. A pulse alone needs a prior.
+            ok = a.bands.get("absolute_real") is not None
+            self._ident = {"identified": bool(ok), "status": dict(a.status), "bands_rad_s": dict(a.bands),
+                           "observable_rad_s": a.ranges.observable, "unobservable_slow_rad_s": a.ranges.unobservable_slow,
+                           "unobservable_fast_rad_s": a.ranges.unobservable_fast,
+                           "excluded_below_rad_s": a.ranges.excluded_slow_below, "reasons": list(a.reasons),
+                           "object_prior_stated": self.scene.object_prior is not None,
+                           "basis": "best case predicted by the physics model"}
+            self._ident_key = key
+        return self._ident
+
+    def followups(self, limits=None):
+        """Measurements that could close the gap, each with its predicted effect.
+
+        Longer pulse, extended window, low-frequency stepped sine and multisine at the
+        poses used so far. Infeasible ones stay in the list with their reasons.
+        """
+        if self.identifiability() is None:
+            return []
+        c = self.scene.constraints
+        lim = Limits(f_min_hz=c.f_min_hz, max_duty=c.max_duty) if limits is None else limits
+        coil = self.scene.pair.tx
+        rows = recommend_measurements(self._assessment, lim, coil_tau_s=coil.inductance_h/coil.resistance_ohm)
+        poses = [q for _, qs in self.segments for q in qs]
+        for r in rows:
+            cand = followup_candidate(self.scene, r)
+            if cand is None:
+                continue
+            p = predict(self.scene, cand)
+            r["candidate"] = {"kind": cand.kind, **{k: (list(map(float, v)) if np.ndim(v) else v)
+                                                    for k, v in cand.params.items()}}
+            r["bench_violations"] = list(p.violations)
+            r["time_s_per_pose"] = p.time_s if np.isfinite(p.time_s) else None
+            if p.feasible:
+                a = predicted_assessment(self.scene, list(self.segments)+[(p, poses)])
+                r["predicted"] = {"status": dict(a.status), "bands_rad_s": dict(a.bands), "resolves": bool(
+                    a.bands.get("absolute_real") is not None and a.ranges.observable is not None),
+                    "observable_rad_s": a.ranges.observable, "unobservable_slow_rad_s": a.ranges.unobservable_slow}
+        return sorted(rows, key=lambda r: (not r.get("predicted", {}).get("resolves", False), not r["feasible"]))
+
     def status(self):
         w = 2*np.pi*np.geomspace(self.scene.constraints.f_min_hz, self.scene.constraints.f_max_hz, 16)
         x = 1j*w[:, None]/self.scene.zeta[None]
@@ -406,6 +467,7 @@ class AdaptivePlanner:
         err = float(np.sqrt(num/den))
         # Only waveforms that were really used count, each at its own poses.
         dist = discriminability_of(self.scene, self.segments)["min_distance"] if self.segments else 0.0
+        ident = self.identifiability()
         reasons = []
         if len(self.poses) < self.stop.min_poses:
             reasons.append("poses")
@@ -413,16 +475,47 @@ class AdaptivePlanner:
             reasons.append("expected_error")
         if dist < self.stop.min_material_distance:
             reasons.append("material_distance")
+        if ident is None or not ident["identified"]:
+            reasons.append("identifiability")
         if not reasons:
             action = "STOP_SUFFICIENT"
         elif self.time_s >= self.stop.max_time_s or self.energy_j >= self.stop.max_energy_j:
             action = "STOP_BUDGET"
+        elif reasons == ["identifiability"]:
+            # More poses of the same waveforms cannot help; a different measurement can.
+            action = "ADD_MEASUREMENT"
         else:
             action = "MEASURE"
-        return {"action": action, "expected_relative_error": err, "min_material_distance": float(dist),
+        return {"identifiability": ident, "action": action, "expected_relative_error": err, "min_material_distance": float(dist),
                 "poses": len(self.poses), "time_s": self.time_s, "energy_j": self.energy_j,
                 "pending": reasons, "basis": "predicted by the physics model, not measured",
                 "probability_of_correct_material": None}
+
+
+def followup_candidate(scene, row):
+    """Concrete waveform for a recommendation, inside the generator's record lengths."""
+    c, k, q = scene.constraints, row["kind"], row["settings"]
+    if k in {"extended_window", "longer_pulse"}:
+        fs = c.clock_hz/64
+        need = 2*q["half_period_s"]*fs
+        n = next((m for m in (2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144) if m >= need), None)
+        if n is None:
+            return None
+        half = n/fs/2
+        width = min(q.get("width_s", 2e-4), .35*half, c.max_duty*half)
+        # Peak current follows from drive and width; keep it inside the limit.
+        r = scene.pair.tx.resistance_ohm+c.pulse_source_ohm
+        settled = 1-np.exp(-width*r/scene.pair.tx.inductance_h)
+        drive = min(c.pulse_drive_v, .95*c.max_current_a*r/max(settled, 1e-9))
+        periods = int(np.clip(np.floor(c.max_time_s/(n/fs))-1, 3, 256))
+        return Candidate("pulse", {"width_s": float(width), "drive_v": float(drive), "samples": int(n), "periods": periods})
+    if k in {"low_frequency_stepped_sine", "low_frequency_multisine"}:
+        f = [x for x in row.get("feasible_frequencies_hz", []) if c.f_min_hz <= x <= c.f_max_hz]
+        if len(f) < 2:
+            return None
+        return Candidate("sine" if "stepped" in k else "multisine",
+                         {"frequencies_hz": np.asarray(f), "periods": 4, "amplitude_v": c.max_drive_v})
+    return None
 
 
 def realise_multisine(scene, candidate, *, seed=0):

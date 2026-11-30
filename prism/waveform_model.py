@@ -18,9 +18,11 @@ from .coil_circuit import CoilPair, periodic_response
 from .coil_models import ProbeGeometry
 from .conventions import axis, pack, positive
 from .dsrf import TensorDSRF, fit_tensor_fd, td_kernel
+from .identifiability import ScalarData, assess, join, quantity_intervals
 from .multisine import crest_factor, schroeder_phases, select_bins, synthesize
 from .physics import MU0
 from .pulse import clamped_pulse_current
+from .relaxation_bounds import ObjectPrior, rate_bounds
 
 
 KINDS = ("sine", "pulse", "multisine", "chirp")
@@ -73,6 +75,7 @@ class Scene:
     mutual_h: float = 3e-7
     background: bool = True
     constraints: Constraints = field(default_factory=Constraints)
+    object_prior: ObjectPrior | None = None
 
     def pose_information(self, poses=None):
         a = self.probe.design(self.position_m, self.poses if poses is None else poses)
@@ -459,6 +462,88 @@ def information(scene, pred, prior, *, information=None, poses=None):
             "pose_rank": int(np.linalg.matrix_rank(a))}
 
 
+# ---------------------------------------------------------------- identifiability
+
+def slowest_allowed(prior):
+    """(zeta, amplitude) of the sphere that the prior allows at its slow end. A planning
+    case: real objects are faster or equal, so a plan that resolves it is safe."""
+    from .analytic import sphere_relaxations
+    z, c, _ = sphere_relaxations(prior.outer_radius_m.high, 1.0 if prior.conductivity_s_m is None
+                                 else prior.conductivity_s_m.high, prior.relative_permeability.high, 400)
+    if prior.conductivity_s_m is None:
+        from .relaxation_bounds import UNIVERSAL_CONDUCTIVITY
+        z = z/UNIVERSAL_CONDUCTIVITY
+    return z, c
+
+
+def predicted_block(scene, pred, poses, relaxations, *, dc_limit=None):
+    """Noise-free ScalarData of an isotropic object for one waveform at `poses`.
+
+    Whitened with the predicted noise, so profile intervals are what the waveform could
+    achieve at best. dc_limit None leaves the DC limit of a spectrum unknown.
+    """
+    from dataclasses import replace
+    a = scene.probe.design(scene.position_m, np.asarray(poses, float))
+    gain = float(np.sqrt(np.sum(a[:, :3].sum(1)**2)))
+    # Pulse recovery and headroom do not depend on the grid, only the kernel is used.
+    wide = replace(scene, library=())
+
+    def rows(z):
+        return predict(replace(wide, zeta=np.asarray(z, float)), pred.candidate).rows*gain
+    z0, c0 = relaxations
+    k = rows(z0)
+    static = k[:, :1]
+    b = k[:, 1:]@np.asarray(c0)
+    fd = pred.domain == "fd"
+    window = (2*np.pi*pred.axis[0], 2*np.pi*pred.axis[-1]) if fd else (1/pred.axis[-1], 1/pred.axis[0])
+    return ScalarData(b, lambda z: rows(z)[:, 1:], static if fd and dc_limit is None else np.zeros((len(b), 0)),
+                      window, float(np.max(np.abs(b))), None if dc_limit is None else float(dc_limit),
+                      (pred.domain,))
+
+
+def _joined(scene, segments, bounds, dc_limit):
+    relaxations = slowest_allowed(scene.object_prior) if scene.object_prior is not None else None
+    if relaxations is None:
+        # Nothing is known: plan on the library mean, the bound stays absent.
+        c = np.mean([e.theta[1:, :3].mean(1) for e in scene.library], axis=0)
+        relaxations = (scene.zeta, np.maximum(c, 0))
+    kinds = {p.domain for p, q in segments}
+    dc = dc_limit if kinds == {"td"} else None
+    return join([predicted_block(scene, p, q, relaxations, dc_limit=dc) for p, q in segments])
+
+
+def predicted_assessment(scene, segments, *, dc_limit=0.0, tolerance=0.1, omega=None):
+    """Identifiability that the waveforms in `segments` [(Prediction, poses), ...] would
+    give at best: prediction noise only, perfect poses, dipole model. A failing
+    prediction is reliable; a passing one is a necessary condition."""
+    segments = [(p, np.asarray(q, float)) for p, q in segments if p.rows.shape[0] and len(q)]
+    if not segments:
+        raise ValueError("no waveform to assess")
+    b = None if scene.object_prior is None else rate_bounds(scene.object_prior)
+    d = _joined(scene, segments, b, dc_limit)
+    lo, hi = d.window
+    return assess(d, bounds=b, omega=np.geomspace(lo, hi, 7) if omega is None else omega, t_s=np.geomspace(1/hi, 1/lo, 6),
+                  tolerance=tolerance, test_prior=False)
+
+
+def absolute_half_width(scene, segments, *, omega=None, dc_limit=0.0):
+    """Cheap score: median relative half width of Re M over the reporting band, for the
+    slowest object the prior allows. 1.0 or more means nothing useful is known."""
+    segments = [(p, np.asarray(q, float)) for p, q in segments if p.rows.shape[0] and len(q)]
+    if not segments or scene.object_prior is None:
+        return 1.0
+    b = rate_bounds(scene.object_prior, draws=200)
+    w = 2*np.pi*np.geomspace(2e3, 1.6e4, 3) if omega is None else axis(omega, "omega")
+    try:
+        q = quantity_intervals(_joined(scene, segments, b, dc_limit), low_rate=b.lower, omega=w, cap=b.amplitude_max_m3,
+                               per_decade=8)
+    except ValueError:
+        return 1.0
+    size = np.hypot(q["real"].best, q["imag"].best)
+    h = np.median(q["real"].half_width/np.maximum(size, 1e-300))
+    return float(min(h, 1.0)) if np.isfinite(h) else 1.0
+
+
 def positive_weights(weights):
     out = {k: float(x) for k, x in weights.items()}
     if any(not np.isfinite(x) or x < 0 for x in out.values()) or sum(out.values()) <= 0:
@@ -468,4 +553,5 @@ def positive_weights(weights):
 
 __all__ = ["KINDS", "Constraints", "LibraryEntry", "Scene", "Candidate", "Prediction", "predict",
            "entry_from_spectrum", "entry_from_model", "prior_covariance", "responses", "discriminability",
-           "information", "positive_weights", "positive"]
+           "information", "positive_weights", "positive", "slowest_allowed", "predicted_block", "predicted_assessment",
+           "absolute_half_width"]
