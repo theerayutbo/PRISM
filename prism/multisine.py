@@ -71,10 +71,13 @@ def select_bins(targets_hz, *, sample_rate_hz, samples, odd_only=True, relative_
                 if (k % 2 == 1 or not odd_only) and k not in chosen]
         near = [k for k in cand if lo <= k <= hi]
         if not near:
-            # Coarse bins at low frequency: take the closest allowed one.
-            if not cand:
-                cand = [k for k in range(1, int(ideal)+4) if (k % 2 == 1 or not odd_only) and k not in chosen]
-            near = [min(cand, key=lambda k: abs(k-ideal))]
+            # Coarse bins at low frequency: take the closest allowed one, up to a
+            # factor of two away. Beyond that the request cannot be honoured.
+            wide = [k for k in range(1, int(2*ideal)+2)
+                    if (k % 2 == 1 or not odd_only) and k not in chosen and k < samples*.4]
+            if not wide:
+                raise ValueError("too many tones for the available bins")
+            near = [min(wide, key=lambda k: abs(k-ideal))]
 
         def cost(k):
             hits = len(third_order_hits(chosen+[k])) if avoid_collisions and len(chosen) > 1 else 0
