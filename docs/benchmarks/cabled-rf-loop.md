@@ -217,8 +217,8 @@ the owner's word. Sum of unsent lines below 100 kHz, output-referred (noise 21 u
 
 - At 9.69 mV the prediction holds: the excess falls to the 57 to 68 uV that remain, near the predicted point. A model
   with the response fitted at offset 0 only predicts the other crossings without a free number (OUT2 -5 mV: even/odd
-  89/308 predicted, 72/315 measured; -7 mV: 276/154 against 263/151). It misses in size on OUT1 from -5 to -7 mV by
-  8 to 20 %.
+  89/308 predicted, 72/315 measured; -7 mV: 276/154 against 263/151). On OUT1 at -5 and
+  -7 mV it is 8 and 13 % too large.
 - At 19.39 mV it holds only in part. Unsent power falls by 86 % (OUT1) and 91 % (OUT2) at +15 mV, but gradually and
   not to the floor. 104 uV remain, mostly even lines, and 33.14 kHz is still the strongest of them.
 - The model fails at -15 mV, where the signal crosses the code from the other side: 253 and 240 uV predicted, 155 and
@@ -226,6 +226,6 @@ the owner's word. Sum of unsent lines below 100 kHz, output-referred (noise 21 u
 - So the step is the main source and not the only one. A remaining part grows with the drive (about 60 uV at 9.7 mV,
   104 uV at 19.4 mV) and lies around 30 to 40 kHz as well. Its origin is not established. A fixed step shrinks
   relative to a larger drive; this part need not, so it has to be measured at the PRISM drive.
-- With the offset set, the worst line is -38 to -48 dBc. The -50 dBc of the 0.3 % limit is still not met at
+- With the offset set, the worst line is -38 to -43 dBc. The -50 dBc of the 0.3 % limit is still not met at
   these levels. The statement in an earlier version that the 33 kHz lines are fully explained is withdrawn.
 
