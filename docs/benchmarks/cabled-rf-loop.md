@@ -186,6 +186,13 @@ The test is to move the offset. Signal 3.77 mV peak, sum of all unsent lines bel
 - It is not a code of B's converter: B's DC at the step is 20.5, 19.7 and 23.1 e-3 in the three cases.
 - The generator looked cleaner only because its calibration offset kept small signals away from the code. At 19 mV
   its signal crosses it, one-sided, which gives the even-order lines reported above.
+- The lines near 33 kHz. A one-sided step makes even lines (measured 87 % of the unsent power, step alone 75 to
+  83 %), but an instantaneous step explains only 45 % of the power and not its concentration at 30 to 40 kHz
+  (164 uV measured, 65 uV predicted on OUT1). With one smooth frequency response behind the step it explains 80 to
+  94 % of the held-out lines (every fourth line; scrambled phases give about 0) for the generator at 19 mV on both
+  outputs, for the offset scan and for the IQ application at 0.01 and 0.02. The response is alike in all of them: about 0.5 at 5 kHz, 1.6 to 2.3 near 35 kHz,
+  1 at 70 kHz and above. The path to B is flat within 0.5 dB, so the peak belongs to the error. What makes it is not
+  established. The IQ application at 0.004 does not fit (0.05): there the error is about as large as the signal.
 - The step in the IQ application is larger (about 1.0 to 1.6 mV) than in the generator (0.7 to 1.0 mV) by a factor
   of about two. This is not explained. One unchecked possibility is that both outputs move in that application.
 - What sits behind the step (converter, its supply or reference, the code interface) is not established. B was shown
