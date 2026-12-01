@@ -33,8 +33,9 @@ twice. They reproduced every finding with their own scripts. The main ones and t
    slightly wrong. The intervals hold noise only, so they understate the error wherever coil,
    pose or calibration errors dominate. The bound assumes a linear isotropic material at constant
    temperature; it is cautious by a factor of 4 to 130 for thin shapes.
-   A pulse cannot test that an object is nonmagnetic. The identifiability code had two rounds of
-   independent review; the fixes of the second were not reviewed again.
+   A pulse cannot test that an object is nonmagnetic, and a wrong "nonmagnetic" statement only
+   warns. The identifiability code had three rounds of independent review; the fixes of the third
+   were not reviewed again.
 4. **Pose error dominates.** See the benchmark. For the simulated geometry, 1 mm and 0.3 degrees
    cost about 17 percent and 3 mm and 0.5 degrees about 54 percent. The residual gate tripped in
    every such run.

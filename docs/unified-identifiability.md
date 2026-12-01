@@ -122,8 +122,9 @@ while the tensor is known. `absolute` needs both the real and the imaginary part
 
 Coverage of the truth: 94 to 100 percent for spheres (120 noise draws per case, five frequencies
 and four times), above 88 percent for single poles at noise 1e-3 to 1e-5 of the unit decay, after
-candidates are added around the poles in use. The intervals agree with two independent solvers
-(SLSQP and a cutting-plane LP). A solver that fails returns no bound. Rates that leave no trace, such
+candidates are added around the poles in use. In review the intervals agreed with an independent
+SLSQP solution within 0.05 percent (scripts outside the repository); the tests check them without a
+solver, against a spectrum built to fit as well. A solver that fails returns no bound. Rates that leave no trace, such
 as those beyond the receiver, stay in the problem and are limited by the amplitude bound alone.
 Outside the frequency and time window of the data nothing is identified. The intervals contain noise only. In the
 [benchmark](benchmarks/unified-benchmark.md) the median coverage of the pulse intervals was 100 percent with
@@ -171,7 +172,7 @@ error. Relaxations below the lowest tone remain unobserved and are still listed.
 
 ## Review record
 
-One independent reviewer, two rounds (2026-11-30), synthetic data only.
+Independent reviewers, three rounds (2026-11-30 and 2026-12-01), synthetic data only.
 
 Round 1: two blockers and twelve major faults, all reproduced. A magnetic object with an assumed zero
 DC limit became green; the prior was tested on the mean only and a conductivity error of 2.9 passed;
@@ -184,5 +185,15 @@ receiver or far above the first gate were dropped from the intervals, so a corre
 wrong identified spectrum (errors 9 to 22 percent in the cases built to show it). Four majors: the
 recommendation for a possibly magnetic object was to average longer; intervals counted as identified
 outside the measured window; dashboard panels were stale between assessments; "nonmagnetic" was a
-statement without uncertainty. All were fixed and have regression tests. **The fixes of round 2 have
-not been reviewed again**, only checked with the reviewer's own scripts.
+statement without uncertainty. All were fixed and have regression tests.
+
+Round 3, a new reviewer on the round 2 fixes: all eight hold in the code. Two majors: the blocker fix
+had no test that failed when it was reverted, and a spectrum relabelled as a reference in a file kept
+an exact decay. Five minor faults: the stale label was untested; a failed assessment broke the page;
+`td_to_fd` and `assess` accepted bounds or FEM rates that do not follow from the prior; the DC limit
+of a nonmagnetic prior was called identified; the fast-side reason and recommendations were untested
+and given regardless of cause. All were fixed with regression tests, and 21 mutations of the fixed
+code are caught. Left to the owner: a wrong "nonmagnetic" statement only warns (a sphere with
+relative permeability 1.1 gives 10 to 12 percent error and still passes); the grid top of 1000 times
+the window has no test; gaps between joined windows count as measured. **The fixes of round 3 have
+not been reviewed again.**
