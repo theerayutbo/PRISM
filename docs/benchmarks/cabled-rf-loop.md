@@ -74,8 +74,7 @@ Ten-tone multisine against drive:
 The error falls by 8 dB per doubling of the drive and the gain rises with it, as with an error of nearly fixed
 size around zero output. In the 29 MHz data the strongest 20 unexcited lines seen by board B and by the RTL-SDR
 agree to 3 degrees and 0.0 % median amplitude (coherence 0.997): two unrelated receivers, so the error is made in
-the transmit chain of board A. This run does not establish its cause; the run with the stock generator below does
-not show it.
+the transmit chain of board A. The offset scan at the end of this page locates it: a step at DAC code zero.
 
 What follows for PRISM:
 
@@ -130,13 +129,11 @@ received level, not by the nominal setting:
 | stock generator 9.7 mV | 307e-6 | -38.4 dBc | 3.7e-6 | -33.3 dBc |
 | stock generator 19.4 mV | 611e-6 | -30.6 dBc | 18e-6 | -29.2 dBc |
 
-- At a similar received level the generator is 14 to 23 dB cleaner. Output, converter hardware, cable and receiver are
-  the same, so the error of nearly fixed size around zero belongs to the transmit path of the IQ application. The
-  comparison is hours apart and not a back-to-back pair. Board B was not repeated with the generator.
+- At a similar received level the generator is 14 to 23 dB cleaner. An earlier version of this page concluded that
+  the error belongs to the IQ application. That conclusion was wrong: see the offset scan below.
 - The generator is not clean enough either. The -50 dBc that the 0.3 % limit needs is missed by 11 to 19 dB, and
   at 19.4 mV even-order lines appear around 33 kHz (-30.6 dBc; -30.7 on repeat). They stay put when the receiver is
-  tuned to 62.5, 80, 100, 150 and 200 kHz, so they are not made by its mixer. Whether the output of A or the input of
-  B makes them is not established.
+  tuned to 62.5, 80, 100, 150 and 200 kHz, so they are not made by its mixer. The offset scan below explains them.
 
 | Waveform, 20 mV | Result |
 |---|---|
@@ -151,3 +148,47 @@ received level, not by the nominal setting:
 - The PWM excess sits on even harmonics between 180 and 250 kHz, steady over the record, and also stays put with the
   receiver tuning. Its origin is not established. It lies above the 100 kHz of this test.
 - There is no coil, no current channel and no object. This is not an MPT measurement and opens no hardware gate.
+
+## Where the error sits: back to back, OUT2 and an offset scan (2026-12-01)
+
+First the same ten-line period again, generator, then IQ application, then generator, within six minutes, OUT1, same
+received level (59 to 64, 117 to 124, 243 to 247 e-6), same analysis for both:
+
+| Source | about 60e-6 | about 122e-6 | about 246e-6 |
+|---|---|---|---|
+| generator, before / after | -28.5 / -28.6 | -37.0 / -36.7 | -41.6 / -42.0 |
+| IQ application, six runs, carrier 31, 62 and 78 kHz | -6.3 to -9.9 | -15.2 to -16.7 | -20.5 to -24.9 |
+| generator, OUT2 | -34.7 | -37.8 | -35.2 |
+
+(worst unsent line, dBc.) The difference is repeatable. It does not name the cause, because the idle output differs
+too: B sees 6.0e-3 more DC with the IQ application, 12.9 mV at the outputs. A step sgn(v - v0) fitted to the unsent
+lines puts v0 at zero for the IQ application and, for the generator, 7.25 mV (OUT1, sign open in this fit) and
+-5.25 mV (OUT2) from its idle point. 7.25 + 5.25 = 12.5 mV, the DC difference: the generator shifts both outputs by
+its calibration, the IQ application does not.
+
+The test is to move the offset. Signal 3.77 mV peak, sum of all unsent lines below 100 kHz, output-referred:
+
+| Generator offset | OUT1 | OUT2 |
+|---|---|---|
+| -16 to -10 mV (OUT2: -16 to -8) | 82 to 121 uV | 105 to 178 uV |
+| step region: -8, -7, -6 (OUT2: -6, -5, -4) mV | 292, 307, 262 uV | 386, 431, 366 uV |
+| from -4 (OUT2: -2) to +16 mV | 55 to 71 uV | 56 to 91 uV |
+
+| IQ application, 0.004 full scale (1.5 mV peak), DC at A from idle | all unsent lines |
+|---|---|
+| 0 (two runs) | 707, 708 uV |
+| +2.2, +2.2, -6.0, -6.5, -6.6 mV | 69, 67, 29, 37, 45 uV |
+| +1.4, -1.7, +3.8 mV | 298, 142, 171 uV |
+
+- The error follows the output code, not the application. It appears in the generator as soon as the offset puts the
+  signal across one code (0.7 mV step on OUT1, 1.0 mV on OUT2) and leaves the IQ application when a small DC moves
+  its signal off that code. The code is where the IQ application idles, so it is taken to be DAC code zero.
+- It is not a code of B's converter: B's DC at the step is 20.5, 19.7 and 23.1 e-3 in the three cases.
+- The generator looked cleaner only because its calibration offset kept small signals away from the code. At 19 mV
+  its signal crosses it, one-sided, which gives the even-order lines reported above.
+- The step in the IQ application is larger (about 1.0 to 1.6 mV) than in the generator (0.7 to 1.0 mV) by a factor
+  of about two. This is not explained. One unchecked possibility is that both outputs move in that application.
+- What sits behind the step (converter, its supply or reference, the code interface) is not established. B was shown
+  to have the same error with the IQ application; C and D were not tested, nor was any board at a larger drive.
+- For PRISM: keep the signal off code zero with an offset, and measure the step at the real drive level. Nothing here
+  is an MPT measurement and no gate changes.
