@@ -74,11 +74,12 @@ Ten-tone multisine against drive:
 The error falls by 8 dB per doubling of the drive and the gain rises with it, as with an error of nearly fixed
 size around zero output. In the 29 MHz data the strongest 20 unexcited lines seen by board B and by the RTL-SDR
 agree to 3 degrees and 0.0 % median amplitude (coherence 0.997): two unrelated receivers, so the error is made in
-the transmit chain of board A. Its cause (converter, output amplifier, application) is not established.
+the transmit chain of board A. This run does not establish its cause; the run with the stock generator below does
+not show it.
 
 What follows for PRISM:
 
-- Below 0.02 of full scale this output cannot carry multisine, chirp or pulse waveforms for MPT. The limit of
+- Below 0.02 of full scale this output, driven by this application, cannot carry multisine, chirp or pulse waveforms for MPT. The limit of
   0.02 in these tests is a bench rule, not a PRISM drive level. H8 has to be passed at the real drive level, and
   the result must not be extrapolated from here.
 - Stepped sine hides the error at 60 and 90 kHz, where the harmonics fall outside the band, and shows it at 12 kHz.
@@ -104,7 +105,49 @@ judged by the RTL-SDR, which has no such leak: its level is within 2 dB of the r
 - The clocks close to their drift: -4.23 - 11.01 = -15.24 ppm (the low-band value, nearest in time; the 29 MHz run
   hours earlier had +11.12), measured -15.25. With a shared clock the estimator reports zero.
 - Both transmit chains have the error, B somewhat more. So it is not a fault of one board. It is common to the
-  board type or to the application, and these data cannot tell which: sending the same waveforms with the stock
-  generator would.
+  board type or to the application, and these data cannot tell which; the next section sends the same period with
+  the stock generator.
 - In the low band the gain of B at 0.12 to 12 kHz is 10 to 15 percent below its gain at 90 kHz; for A all five
   tones lie within 4 percent of that.
+
+## Stock generator over SCPI, 1 to 100 kHz (2026-12-01)
+
+Board A OUT1 driven by its own SCPI generator, arbitrary buffer read at 8 or 64 clocks per sample, one finite burst
+of 5.5 s per waveform, at most 20 mV peak. Board B receives with the same IQ application as before. 27 records, then
+12 with the receiver tuned elsewhere. Settings and the stored waveform were read back before every burst and both
+outputs read back as off after it. A 2.005 s burst was measured to last 2.0 s. The owner stated the cables as unchanged.
+
+Same ten lines and same period shape as the low-band run above, one receiver, one output, other day part. A nominal
+0.02 of full scale from the IQ application arrives as strongly as 7.7 mV from the generator, so rows are matched by
+received level, not by the nominal setting:
+
+| Source | received strongest line | worst unsent line | same, absolute | all unsent lines |
+|---|---|---|---|---|
+| IQ application 0.005 | 59e-6 | -7.8 dBc | 24e-6 | -1.4 dBc |
+| IQ application 0.010 | 119e-6 | -15.9 dBc | 19e-6 | -8.9 dBc |
+| IQ application 0.020 | 246e-6 | -23.9 dBc | 16e-6 | -16.7 dBc |
+| stock generator 4.8 mV | 155e-6 | -38.6 dBc | 1.8e-6 | -31.1 dBc |
+| stock generator 9.7 mV | 307e-6 | -38.4 dBc | 3.7e-6 | -33.3 dBc |
+| stock generator 19.4 mV | 611e-6 | -30.6 dBc | 18e-6 | -29.2 dBc |
+
+- At a similar received level the generator is 14 to 23 dB cleaner. Output, converter hardware, cable and receiver are
+  the same, so the error of nearly fixed size around zero belongs to the transmit path of the IQ application. The
+  comparison is hours apart and not a back-to-back pair. Board B was not repeated with the generator.
+- The generator is not clean enough either. The -50 dBc that the 0.3 % limit needs is missed by 11 to 19 dB, and
+  at 19.4 mV even-order lines appear around 33 kHz (-30.6 dBc; -30.7 on repeat). They stay put when the receiver is
+  tuned to 62.5, 80, 100, 150 and 200 kHz, so they are not made by its mixer. Whether the output of A or the input of
+  B makes them is not established.
+
+| Waveform, 20 mV | Result |
+|---|---|
+| multisine 24 lines, 0.954 to 100.0 kHz | amplitude 0.50 dB peak to peak, phase 0.56 degrees rms, worst unsent line -31.4 dBc |
+| multisine 105 lines, 0.954 to 100.1 kHz | amplitude 0.63 dB peak to peak, phase 0.73 degrees rms |
+| PWM 0.95 to 122 kHz in octaves, duty 50 and 25 % | harmonics above a tenth of the strongest: within 1.1 dB peak to peak and 1.4 degrees rms of theory |
+| PWM, lines that theory says are absent, below 100 kHz | -55.8 dBc or lower (fourteen of sixteen -66 or lower) |
+| PWM, same, 180 to 250 kHz | up to -33.5 dBc |
+
+- A two-level signal hides a static nonlinearity: it maps two levels to two levels. Clean PWM harmonics therefore
+  say nothing about the linearity of this output.
+- The PWM excess sits on even harmonics between 180 and 250 kHz, steady over the record, and also stays put with the
+  receiver tuning. Its origin is not established. It lies above the 100 kHz of this test.
+- There is no coil, no current channel and no object. This is not an MPT measurement and opens no hardware gate.
