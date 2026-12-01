@@ -199,3 +199,33 @@ The test is to move the offset. Signal 3.77 mV peak, sum of all unsent lines bel
   to have the same error with the IQ application; C and D were not tested, nor was any board at a larger drive.
 - For PRISM: keep the signal off code zero with an offset, and measure the step at the real drive level. Nothing here
   is an MPT measurement and no gate changes.
+
+## Offset test of the 33 kHz lines (2026-12-01)
+
+Written before the run: if the step model is right, the lines drop once the offset takes the signal off code zero
+(9.69 mV peak: +2.4 mV on OUT1, +4.4 mV on OUT2; 19.39 mV peak: +12.1 and +14.1 mV), and the unsent lines become
+odd when the signal is centred on it. Offset plus peak at most 20 mV in the first part and 35 mV in the second, on
+the owner's word. Sum of unsent lines below 100 kHz, output-referred (noise 21 uV); line at 33.14 kHz:
+
+| Case | OUT1 | OUT2 |
+|---|---|---|
+| 9.69 mV, offset 0 (two runs) | 89, 90 uV, -38.0 and -37.8 dBc | 207, 206 uV, -30.4 and -30.2 dBc |
+| 9.69 mV, offset past the predicted point (+4 and +5 to +10 mV) | 57 to 66 uV, -39.9 to -46.1 dBc | 59 to 68 uV, -38.6 to -48.4 dBc |
+| 9.69 mV, centred on the step (-7 / -5 mV), even / odd | 78 / 221 uV | 70 / 315 uV |
+| 19.39 mV, offset 0 (two runs) | 281, 280 uV, -30.7 dBc | 351, 353 uV, -29.7 and -29.6 dBc |
+| 19.39 mV, offset +15 mV (34.4 mV in all) | 104 uV, -38.5 dBc | 104 uV, -39.0 dBc |
+
+- At 9.69 mV the prediction holds: the excess falls to the 57 to 68 uV that remain, near the predicted point. A model
+  with the response fitted at offset 0 only predicts the other crossings without a free number (OUT2 -5 mV: even/odd
+  89/308 predicted, 72/315 measured; -7 mV: 276/154 against 263/151). It misses in size on OUT1 from -5 to -7 mV by
+  8 to 20 %.
+- At 19.39 mV it holds only in part. Unsent power falls by 86 % (OUT1) and 91 % (OUT2) at +15 mV, but gradually and
+  not to the floor. 104 uV remain, mostly even lines, and 33.14 kHz is still the strongest of them.
+- The model fails at -15 mV, where the signal crosses the code from the other side: 253 and 240 uV predicted, 155 and
+  162 uV measured.
+- So the step is the main source and not the only one. A remaining part grows with the drive (about 60 uV at 9.7 mV,
+  104 uV at 19.4 mV) and lies around 30 to 40 kHz as well. Its origin is not established. A fixed step shrinks
+  relative to a larger drive; this part need not, so it has to be measured at the PRISM drive.
+- With the offset set, the worst line is -38 to -48 dBc. The -50 dBc of the 0.3 % limit is still not met at
+  these levels. The statement in an earlier version that the 33 kHz lines are fully explained is withdrawn.
+
