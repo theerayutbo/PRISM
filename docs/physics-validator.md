@@ -35,5 +35,8 @@ Use solid/hollow pairs and conductivity standards first. Build a reference ensem
 ## Status
 Offline numerical diagnostics, reference contract and synthetic tests added. Actual solver integration, reference dataset, calibration, uncertainty envelope, continuous acquisition and experimental validation remain open.
 
+## Relaxation physics
+`validate_relaxation(result)` checks a unified result against the eddy-current bound of the stated object and reports observable and unobservable relaxation ranges separately. It blocks unassessed results, unbounded pulse results, contradicted priors, unidentified spectra and amplitudes above the enclosing sphere. See [identifiability](unified-identifiability.md).
+
 ## AI-AMPT closed loop
 Measure → Validate → Recommend → Re-measure → update evidence. The current weighted inversion, reference comparison and next-pose ranking are deterministic baseline methods, not trained AI. Future AI agent orchestrates qualified tools, and learned adaptive policies may be compared against numerical experimental design. Preserve raw observations, independent validation, operator control and explicit stopping criteria.

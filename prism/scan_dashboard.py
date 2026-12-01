@@ -1,18 +1,22 @@
 """Local fingerprint-style scan dashboard: synthetic demo or recorded replay.
 
+`--unified` adds the multi-waveform view at /unified, driven by a synthetic session.
 No hardware activation, no remote endpoints and no live timing claims.
 """
 import argparse
 import json
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
 import time
+from urllib.parse import parse_qs,urlsplit
 
 import numpy as np
 
 from .scan_monitor import ScanMonitor
 from .adaptive_frequency import FrequencyScheduler
 from .reference_bank import load_bank
+from .unified_page import HTML as UNIFIED_HTML
 
 
 def demo_rows(frequencies):
@@ -106,6 +110,11 @@ def main():
     p.add_argument("--require-reference",action="store_true")
     p.add_argument("--frequencies",nargs="+",type=int,default=[100000,1000000,13560000])
     p.add_argument("--port",type=int,default=8765)
+    p.add_argument("--unified",action="store_true",help="Serve the unified MPT view at /unified (synthetic session)")
+    p.add_argument("--unified-waveform",choices=["sine","pulse","multisine","chirp","auto"],default="auto")
+    p.add_argument("--unified-object",default="synthetic_anisotropic")
+    p.add_argument("--unified-object-prior",help="JSON file with the stated object limits (prism.relaxation_bounds.ObjectPrior)")
+    p.add_argument("--mpt-calculator",help="MPT-Calculator checkout, enables --unified-object fem_dualbar")
     args=p.parse_args()
     mode="replay" if args.replay else "mock"
     session_dir=Path(args.session_dir).resolve() if args.session_dir else None
@@ -128,10 +137,60 @@ def main():
         rows=iter(())
     exhausted=False
     last=0.0
+    state_lock=threading.Lock()  # the v0.1 replay state is shared by request threads
+    runner=None
+    if args.unified:
+        from .unified_session import SessionRunner
+        prior=None
+        if args.unified_object_prior:
+            from .relaxation_bounds import ObjectPrior
+            path=Path(args.unified_object_prior)
+            if path.stat().st_size>100_000:
+                raise ValueError("object prior file too large")
+            prior=ObjectPrior.from_dict(json.loads(path.read_text()))
+        runner=SessionRunner(waveform=args.unified_waveform,object_name=args.unified_object,
+                             fem_root=args.mpt_calculator,object_prior=prior).start()
     class Handler(BaseHTTPRequestHandler):
+        timeout=10  # an idle connection must not block the single-threaded server
+        def local_host(self):
+            # Refuse foreign Host headers on the new routes (DNS rebinding).
+            return self.headers.get("Host") in {f"127.0.0.1:{args.port}",f"localhost:{args.port}"}
+        def do_POST(self):
+            if runner is not None and not self.local_host():
+                self.send_error(403);return
+            try:
+                url=urlsplit(self.path)
+            except ValueError:
+                self.send_error(400);return
+            # Custom header: a cross-site form cannot set it, so it cannot restart the session.
+            if runner is None or url.path!="/unified/select" or self.headers.get("X-PRISM")!="1":
+                self.send_error(404);return
+            try:
+                runner.select(parse_qs(url.query).get("waveform",[""])[0])
+            except ValueError:
+                self.send_error(400);return
+            self.send_response(204);self.end_headers()
         def do_GET(self):
+            with state_lock:
+                reply=self.build_reply()
+            if reply is None:
+                return
+            typ,body=reply
+            self.send_response(200)
+            self.send_header("Content-Type",typ)
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def build_reply(self):
             nonlocal exhausted,last,offset
-            if self.path=="/":
+            if self.path.startswith("/unified") and runner is not None and not self.local_host():
+                self.send_error(403);return
+            if self.path=="/unified" and runner is not None:
+                body=UNIFIED_HTML.encode();typ="text/html; charset=utf-8"
+            elif self.path=="/unified/state" and runner is not None:
+                body=json.dumps(runner.state(),allow_nan=False).encode();typ="application/json"
+            elif self.path=="/":
                 body=HTML.encode();typ="text/html; charset=utf-8"
             elif self.path=="/state" and session_dir is not None:
                 state_path=session_dir/"state.json"
@@ -190,16 +249,13 @@ def main():
                 typ="application/json"
             else:
                 self.send_error(404);return
-            self.send_response(200)
-            self.send_header("Content-Type",typ)
-            self.send_header("Cache-Control","no-store")
-            self.send_header("Content-Length",str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            return typ,body
         def log_message(self,*args):
             pass
-    with HTTPServer(("127.0.0.1",args.port),Handler) as server:
-        print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}")
+    with ThreadingHTTPServer(("127.0.0.1",args.port),Handler) as server:
+        print(f"PRISM {mode} dashboard: http://127.0.0.1:{args.port}",flush=True)
+        if runner is not None:
+            print(f"PRISM unified view (synthetic session): http://127.0.0.1:{args.port}/unified",flush=True)
         server.serve_forever()
 
 
