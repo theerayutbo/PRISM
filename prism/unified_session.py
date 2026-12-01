@@ -184,7 +184,10 @@ class UnifiedSession:
         self._result, self._validation = tensor(assess), None
         if self._result is not None and assess:
             self._validation = validate_relaxation(self._result)
-            self._panel = dict(self._identifiability_panel() or {}, poses=len(scan)) or None
+            # An assessment that was asked for and failed is shown as failed, not as an empty panel.
+            panel = self._identifiability_panel() or {
+                "failed": True, "error": self._result.quality.get("identifiability_error") or "no assessment"}
+            self._panel = dict(panel, poses=len(scan))
         claim = self._claim() if assess else {"identified": False, "value": "not assessed at this pose"}
         state["criteria"]["identifiability"].update(value=claim["value"])
         state["criteria"]["identifiability"]["pass"] = claim["identified"]

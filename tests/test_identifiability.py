@@ -246,27 +246,46 @@ def test_weak_axis_is_reported_on_its_own():
     assert any("p3" in r for r in x.reasons)
 
 
-def test_rates_beyond_the_receiver_stay_in_the_interval():
-    """Relaxations that leave no trace in the gates are limited by the cap, not by nothing."""
+def beyond_the_receiver(sigma):
+    """8 mm sphere at 4e6 S/m plus a term at 6e5 rad/s that the receiver (pole 1e5 Hz) does
+    not pass, stated as an 8.5 mm sphere. The total stays below the cap, so the prior holds."""
     pole = 2*np.pi*1e5
 
     def w(z):
         return np.where(z < .5*pole, weight(z), 0.0)
     slow_z, slow_c, _ = sphere_relaxations(.008, 4e6, 1., 200)
-    zz, cc = np.r_[slow_z, 1.0001e6], np.r_[slow_c, 8e-6]
+    zz, cc = np.r_[slow_z, 6e5], np.r_[slow_c, 1.2e-6]
     zz, cc = zz[np.argsort(zz)], cc[np.argsort(zz)]
     t = np.geomspace(2e-5, 5e-4, 16)
     y = (cc*w(zz)*zz*np.exp(-np.minimum(t[:, None]*zz, 700))).sum(1)
-    b = rate_bounds(sphere_prior(.012, 4e6))
+    b = rate_bounds(sphere_prior(.0085, 4e6))
+    assert cc.sum() < b.amplitude_max_m3
     om = np.geomspace(5e3, 4.5e4, 4)
     ref = -(cc*(1j*om[:, None]/zz)/(1+1j*om[:, None]/zz)).sum(1)
-    d = decay_block(t, y+1e-3*np.random.default_rng(0).normal(size=16), np.full(16, 1e-3), weight=w, dc_limit=0.)
-    q = quantity_intervals(d, low_rate=b.lower, omega=om, cap=b.amplitude_max_m3)
+    d = decay_block(t, y+sigma*np.random.default_rng(0).normal(size=16), np.full(16, sigma), weight=w, dc_limit=0.)
+    return d, b, om, ref
+
+
+def test_rates_beyond_the_receiver_stay_in_the_interval():
+    """Relaxations that leave no trace in the gates are limited by the cap, not by nothing.
+    Dropped from the intervals, they let Im look identified with the truth outside."""
+    d, b, om, ref = beyond_the_receiver(1e-5)
+    x = assess(d, bounds=b, omega=om)
+    assert not x.tests["prior"]["contradicted"]
+    c = x.curves["mean"]
     for n, v in (("real", ref.real), ("imag", ref.imag)):
-        assert np.all((q[n].low <= v) & (v <= q[n].high)), n
-    # An LP-like check: the cap alone leaves this much room in Im at the top of the band.
-    room = (b.amplitude_max_m3-cc.sum())*.02
-    assert q["imag"].half_width[-1] > room
+        assert np.all((c[n].low <= v) & (v <= c[n].high)), n
+    # No solver involved: the fit of least amplitude plus all that the cap leaves, put on a
+    # rate without trace, fits exactly as well. The interval has to reach that spectrum.
+    p = fit_profile(d, low_rate=b.lower, cap=b.amplitude_max_m3)
+    hidden = np.flatnonzero(~p.seen)
+    for i, q in enumerate(om):
+        k = spectrum_weights(p.z, q)[1]
+        c_max = p.c.copy()
+        c_max[hidden[np.argmax(np.abs(k[hidden]))]] += b.amplitude_max_m3-p.c.sum()
+        assert np.sum((d.design(p.z)@c_max-d.b)**2) <= p.best+p.delta
+        low, high = c["imag"].low[i], c["imag"].high[i]
+        assert low-.02*(high-low) <= k@c_max <= high
 
 
 def test_nothing_is_identified_outside_the_measured_window():
@@ -288,6 +307,37 @@ def test_open_dc_limit_asks_for_a_spectrum_not_for_averaging():
     x = assess(replace(sphere(.007, 3e7), dc=(0., 0., b.dc_max_m3)), bounds=b, omega=W, t_s=T[[2, 6]])
     kinds = {r["kind"] for r in recommend(x)}
     assert {"low_frequency_stepped_sine", "low_frequency_multisine", "object_prior"} <= kinds and "more_signal" not in kinds
+
+
+def test_fast_side_is_named_only_where_it_can_account_for_the_width():
+    """A noisy axis is too wide on its own: averaging, not earlier gates. Behind the receiver
+    at high noise the fast side can account for the width: both, for pulse data."""
+    good, bad = sphere(.007, 3e7), sphere(.007, 3e7, sigma=3e-3)
+    noisy = assess({"mean": good, "xx": good, "yy": bad}, bounds=rate_bounds(sphere_prior(.007, 3e7)), omega=W)
+    assert noisy.ranges.unobservable_slow is None and noisy.status["absolute"] != IDENTIFIED
+    assert not any("faster than" in r for r in noisy.reasons)
+    assert [r["kind"] for r in recommend(noisy)] == ["more_signal"]
+    d, b, om, _ = beyond_the_receiver(1e-3)
+    fast = assess(d, bounds=b, omega=om)
+    assert fast.ranges.unobservable_slow is None and fast.status["absolute"] != IDENTIFIED
+    assert any("faster than" in r for r in fast.reasons)
+    assert {r["kind"] for r in recommend(fast)} == {"more_signal", "earlier_gates", "higher_frequency"}
+
+
+def test_spectra_are_not_asked_for_earlier_gates():
+    """A spectrum whose real part is limited by the fast side gets higher frequencies only."""
+    x = assess(spectrum(.007, 3e7, np.geomspace(100, 2e4, 12)), bounds=rate_bounds(sphere_prior(.007, 3e7)),
+               omega=2*np.pi*np.array([100, 1e3, 2e4]))
+    assert x.ranges.unobservable_slow is None and x.status["absolute_real"] != IDENTIFIED
+    assert any("faster than" in r for r in x.reasons)
+    assert {r["kind"] for r in recommend(x)} == {"more_signal", "higher_frequency"}
+
+
+def test_bounds_that_do_not_follow_from_their_prior_are_refused():
+    b = rate_bounds(sphere_prior(.007, 3e7))
+    for bad in (replace(b, lower_hard=2*b.lower_hard), replace(b, fem={"envelope_rad_s": [1e3, 2e3]})):
+        with pytest.raises(ValueError):
+            assess(sphere(.007, 3e7), bounds=bad, omega=W)
 
 
 def test_untestable_prior_is_not_called_contradicted_by_data():

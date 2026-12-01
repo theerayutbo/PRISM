@@ -134,6 +134,18 @@ def test_wrong_dc_limit_shifts_absolute_but_not_difference():
     assert np.allclose(b["absolute"]-a["absolute"], 1e-10, atol=1e-13)
 
 
+def test_td_to_fd_refuses_bounds_that_do_not_follow_from_their_prior():
+    """Twice the slowest rate of the stated 14 mm sphere would make all of its slow,
+    unidentified spectrum look supported."""
+    t, w = np.geomspace(9e-6, 5e-4, 18), np.geomspace(2.5e3, 1e5, 5)
+    z, c, _ = sphere_relaxations(.014, 5.8e7, 1., 1500)
+    y = (c*z*np.exp(-np.minimum(t[:, None]*z, 700))).sum(1)+1e-6*np.random.default_rng(0).normal(size=len(t))
+    honest = rate_bounds(sphere_prior(.014, 5.8e7))
+    assert not td_to_fd(t, y, w, bounds=honest, sigma=np.full(len(t), 1e-6), dc_limit=0.)["supported"].any()
+    with pytest.raises(ValueError, match="do not follow"):
+        td_to_fd(t, y, w, bounds=replace(honest, lower_hard=2*honest.lower_hard), sigma=np.full(len(t), 1e-6), dc_limit=0.)
+
+
 def test_noise_regularisation_and_uncertainty_cover_truth():
     rng = np.random.default_rng(3)
     lam = sphere_spectrum(W[::4], .004, 35e6)

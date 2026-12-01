@@ -101,6 +101,16 @@ def test_bounds_cannot_be_handed_over_without_their_prior():
                 replace(b, confidence=1.0), replace(b, sources=()), replace(b, upper_hard=1e9), replace(b, weakest_input="")):
         with pytest.raises(ValueError):
             checked_bounds(bad)
+    # FEM rates rest on sweeps the bounds do not carry: only those of bounds_with_fem pass.
+    g = bounds_with_fem(prior(), {})
+    assert checked_bounds(g) is g
+    for bad in (replace(g, fem=dict(g.fem, envelope_rad_s=[1e3, 2e3])), replace(b, fem=dict(g.fem)),
+                replace(b, fem={"envelope_rad_s": [1e3, 2e3], "qualified_envelope_rad_s": [1e3, 2e3]})):
+        with pytest.raises(ValueError, match="FEM"):
+            checked_bounds(bad)
+    g.fem["qualified_envelope_rad_s"] = [1e3, 2e3]
+    with pytest.raises(ValueError, match="FEM"):
+        checked_bounds(g)
 
 
 def test_unknown_conductivity_uses_the_universal_limit_and_says_so():

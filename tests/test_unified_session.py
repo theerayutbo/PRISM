@@ -291,7 +291,7 @@ def test_spectral_session_is_not_green_when_the_physics_check_blocks():
 
 
 def test_last_view_is_assessed_and_stale_panels_say_so():
-    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), max_poses=9)
+    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), max_poses=14)
     seen = []
     while s.step():
         st = s.snapshot()
@@ -301,8 +301,60 @@ def test_last_view_is_assessed_and_stale_panels_say_so():
             assert st["panels"]["dsrf"]["status"] is None and not st["sufficiency"]["criteria"]["identifiability"]["pass"]
     last = s.snapshot()
     assert last["terminal"] and last["panels"]["identifiability"]["stale"] is False
-    assert last["panels"]["identifiability"]["poses"] == 9
-    assert (8, (8, False)) not in seen
+    assert last["panels"]["identifiability"]["poses"] == 14
+    # Pose 12 is assessed and pose 13 is not: its view keeps the panel of pose 12 and says so.
+    assert (12, (12, False)) in seen and (13, (12, True)) in seen
+
+
+def test_failed_assessment_is_shown_as_failed(monkeypatch, tmp_path):
+    import re
+    import shutil
+    import prism.unified as u
+
+    def fail(*a, **k):
+        raise RuntimeError("Maximum number of iterations reached.")       # what scipy nnls raises
+    monkeypatch.setattr(u, "assess", fail)
+    s = UnifiedSession(waveform="pulse", object_prior=object_prior("synthetic_anisotropic"), max_poses=9)
+    while s.step():
+        pass
+    st = s.snapshot()
+    p = st["panels"]["identifiability"]
+    assert p["failed"] is True and "iterations" in p["error"] and p["poses"] == 9
+    assert not st["sufficiency"]["criteria"]["identifiability"]["pass"] and not st["sufficiency"]["sufficient"]
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is needed to run the page script")
+    (tmp_path/"state.json").write_text(json.dumps(st, allow_nan=False))
+    (tmp_path/"page.js").write_text(re.search(r"<script>(.*)</script>", HTML, re.S).group(1))
+    (tmp_path/"render.js").write_text(RENDER)
+    out = subprocess.run([node, str(tmp_path/"render.js"), str(tmp_path/"state.json"), str(tmp_path/"page.js")],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stdout+out.stderr
+    text = json.loads(out.stdout)
+    assert "assessment failed" in text["idnote"] and "Nothing is identified" in text["idnote"]
+    assert "failed" in text["decaynote"] and text["lamp"] == "lamp"
+
+
+# Runs render() of the page on a state, with a stand-in for the DOM. Prints the text and class
+# of a few elements, or fails with the exception the browser would have shown.
+RENDER = r"""
+const fs=require('fs'),state=JSON.parse(fs.readFileSync(process.argv[2],'utf8')),script=fs.readFileSync(process.argv[3],'utf8');
+const seen={};
+function fake(id){const store={};return new Proxy(function(){},{
+  get(t,k){if(k in store)return store[k];if(k===Symbol.toPrimitive)return()=>'';if(k==='length')return 0;
+    if(k==='textContent'||k==='className'||k==='value')return '';return fake(id+'.'+String(k))},
+  set(t,k,v){store[k]=v;if(k==='textContent'||k==='className')seen[id]=v;return true},
+  apply(){return fake(id+'()')}})}
+const els={};
+global.document={getElementById:i=>els[i]||(els[i]=fake(i)),createElement:()=>fake('new'),createElementNS:()=>fake('svg'),
+  querySelectorAll:()=>[]};
+global.innerWidth=1000;global.innerHeight=800;global.setInterval=()=>0;
+global.fetch=()=>new Promise(()=>{});global.AbortSignal={timeout:()=>null};
+eval(script+';global.render=render');
+for(const k in seen)delete seen[k];
+render(state);
+process.stdout.write(JSON.stringify({idnote:seen.idnote,decaynote:seen.decaynote,lamp:seen.lamp}));
+"""
 
 
 def test_green_needs_the_whole_reporting_band():

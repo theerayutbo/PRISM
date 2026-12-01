@@ -459,8 +459,9 @@ def late_rate(t_s, values, *, sigma=None, points=3):
 def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, bounds=None, tolerance=0.1, **kw):
     """Decay to spectrum, with the limits stated explicitly.
 
-    bounds: relaxation_bounds.RateBounds of the object. A decay never shows that slower
-    relaxations are absent, so without a bound no real part is supported.
+    bounds: relaxation_bounds.RateBounds of the object, checked against its own prior
+    (`checked_bounds`). A decay never shows that slower relaxations are absent, so without
+    a bound no real part is supported.
     Returned keys:
       difference       lambda(w) - lambda(0) from the fitted relaxations only
       absolute         only with dc_limit and at least one supported frequency, else None
@@ -473,6 +474,8 @@ def td_to_fd(t_s, values, omega, *, fast_amplitude_bound=None, bounds=None, tole
       not_identifiable plain-language list of what the data cannot give
     """
     from .identifiability import IDENTIFIED, decay_block, prior_test, quantity_intervals
+    from .relaxation_bounds import checked_bounds
+    bounds = checked_bounds(bounds)
     w = axis(omega, "omega")
     t, y = axis(t_s, "t"), np.asarray(values, float)
     fit = fit_td(t, y, **kw)

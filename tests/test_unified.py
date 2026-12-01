@@ -364,10 +364,22 @@ def test_relabelled_records_lose_their_verdict_too(results):
         back = MPTResult.from_json(data)
         assert back.quality["identifiability"] is None and back.quality["absolute_identified"] is False
         assert not validate_relaxation(back)["passed"]
+        # Neither a relabelled decay nor a relabelled spectrum passes as an exact decay.
+        assert not to_td(back, np.array([2e-5, 4e-5]))[1].any()
+        with pytest.raises(ValueError, match="too few"):
+            compare(results["TD-MPT"], back, domain="td")
         if source.domain == "td":
-            assert not to_td(back, np.array([2e-5, 4e-5]))[1].any()
             with pytest.raises(ValueError, match="not identifiable"):
                 to_fd(back, np.array([5e3]))
+
+
+def test_dc_limit_of_the_stated_object_is_a_bound_not_an_identified_value(results):
+    """Nonmagnetic puts M(0) in [0, dc_max] with the point estimate at 0: not identified."""
+    for m in ("TD-MPT", "MS-MPT"):
+        r = results[m]
+        assert r.bounds.nonmagnetic and np.allclose(r.dc_limit, 0) and r.quality["identifiability"]["bounds"] is not None
+        d = json.loads(dumps(r))["dsrf"]
+        assert d["dc_limit_identified"] is False and d["dc_limit_interval_m3"] == [0.0, r.bounds.dc_max_m3]
 
 
 def test_stated_nonmagnetic_is_an_assumption_that_a_pulse_cannot_test(results):

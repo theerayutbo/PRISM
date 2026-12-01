@@ -21,9 +21,11 @@ assumes a solid sphere of that radius fits inside the metal.
 This module states what is physically possible. It never states that a mode is absent
 because it was not seen.
 """
+import copy
 from dataclasses import asdict, dataclass, field
 import io
 from pathlib import Path
+import weakref
 import zipfile
 
 import numpy as np
@@ -242,7 +244,8 @@ def rate_bounds(prior, *, draws=4000, seed=0):
 
 
 def checked_bounds(prior):
-    """RateBounds from an ObjectPrior, or a RateBounds that still matches its own prior."""
+    """RateBounds from an ObjectPrior, or a RateBounds that still matches its own prior. FEM
+    rates are accepted only as bounds_with_fem made them."""
     if prior is None:
         return None
     if isinstance(prior, ObjectPrior):
@@ -252,6 +255,9 @@ def checked_bounds(prior):
     from dataclasses import replace
     if replace(prior, fem={}) != rate_bounds(prior.prior):
         raise ValueError("these bounds do not follow from their own prior")
+    made = _WITH_FEM.get(id(prior))
+    if prior.fem and (made is None or made[0]() is not prior or made[1] != prior.fem):
+        raise ValueError("FEM rates must come from bounds_with_fem, not be handed over")
     return prior
 
 
@@ -370,8 +376,15 @@ def fem_constraints(prior, sweeps, *, outer_radius_alpha=None, fractions=(0.001,
             "fractions": list(fractions), "note": "rates of similar objects; never excludes a slower one"}
 
 
+# The sweeps behind FEM rates are not part of RateBounds, so the rates cannot be derived again
+# from the bounds. Only those made here, unchanged since, are accepted by checked_bounds.
+_WITH_FEM = {}
+
+
 def bounds_with_fem(prior, sweeps, *, outer_radius_alpha=None, **kw):
     """Physics bounds with the FEM rates beside them. The bound itself is unchanged."""
     from dataclasses import replace
-    b = rate_bounds(prior)
-    return replace(b, fem=fem_constraints(prior, sweeps, outer_radius_alpha=outer_radius_alpha, **kw))
+    b = replace(rate_bounds(prior), fem=fem_constraints(prior, sweeps, outer_radius_alpha=outer_radius_alpha, **kw))
+    _WITH_FEM[id(b)] = (weakref.ref(b), copy.deepcopy(b.fem))
+    weakref.finalize(b, _WITH_FEM.pop, id(b), None)
+    return b

@@ -579,11 +579,16 @@ def term_report(result):
     own: many grids fit equally well. Only sums over the observable range are constrained."""
     r = _ranges(result)
     if result.model is None or r is None:
-        return {"term_status": None, "individually_identified": None, "dc_limit_identified": False}
+        return {"term_status": None, "individually_identified": None, "dc_limit_identified": False,
+                "dc_limit_interval_m3": None}
     flags = term_flags(result.model.zeta, r)
-    return {"term_status": flags, "individually_identified": [False]*len(flags),
-            "dc_limit_identified": bool(result.dc_limit is not None and result.bounds is not None and result.bounds.nonmagnetic
-                                        and r["excluded_slow_below"] is not None),
+    # The stated object puts M(0) of every principal value in [0, dc_max]. That is a bound, not
+    # a measurement: any value inside it has a half width of at least half its size, so by the
+    # rule used everywhere else (half width within the tolerance of the size) it is never
+    # identified, nonmagnetic or not.
+    b = result.bounds if r["excluded_slow_below"] is not None else None
+    return {"term_status": flags, "individually_identified": [False]*len(flags), "dc_limit_identified": False,
+            "dc_limit_interval_m3": None if b is None else [0.0, float(b.dc_max_m3)],
             "note": "terms of a grid fit; only sums over the observable range are constrained"}
 
 
@@ -918,8 +923,9 @@ def imaginary_from_decay(result, frequency_hz):
 def _step_mask(result, t):
     """Times at which the step-off decay is identified. References are exact by definition."""
     if result.method not in METHODS[:4]:
-        # A reference is exact by definition, but a file that says so is only a file.
-        return np.full(len(t), not (result.domain == "td" and result.provenance.get("loaded_from_file", False)))
+        # A reference is exact by definition, but a file that says so is only a file, whatever
+        # its domain: a relabelled spectrum would otherwise pass as an exact decay.
+        return np.full(len(t), not result.provenance.get("loaded_from_file", False))
     band = result.quality.get("step_band_s")
     if band is None:
         return np.zeros(len(t), bool)

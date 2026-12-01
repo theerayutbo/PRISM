@@ -48,7 +48,8 @@ used to exclude anything.
 
 The bound is as certain as its inputs: `confidence` is a lower limit for the chance that every
 upper end holds, and intervals below 90 percent coverage are refused. `RateBounds` are accepted
-only together with the prior they follow from.
+only together with the prior they follow from, by `process`, `assess` and `td_to_fd` alike, and
+FEM rates only as `bounds_with_fem` made them.
 
 A wrong prior gives a wrong bound. Two safeguards: the data are tested against it
 (`prior_test`, summed over the principal directions, limit 4; a contradicted bound is dropped and
@@ -134,11 +135,14 @@ and without coil-model error, 89 percent in one joint case. Larger pose or calib
   `result.quality["identifiability"]`. `to_fd` raises unless identified and masks the rest. `to_td`
   masks times at which the decay is conditional; `axis_status` in the JSON says the same.
 - No single DSRF term is identified on its own, and the JSON says so. `term_status` only says
-  whether a rate lies in the observable range; the dashboard draws the others in grey.
+  whether a rate lies in the observable range; the dashboard draws the others in grey. Nor is the
+  DC limit: `dc_limit_interval_m3` is the range the stated object allows, and
+  `dc_limit_identified` stays false.
 - `component_std` of a decay is never smaller than half the identifiability interval where that is
   finite. Where it is not, the value is `conditional` and its std is noise only.
 - A saved pulse record loses its verdict: the gates are not in the file, so nothing in the file
-  is believed. A saved spectrum is judged again, without the prior the file claims.
+  is believed. A saved spectrum is judged again, without the prior the file claims. A reference
+  read from a file is not an exact decay, whatever its domain.
 - **Physics Validator** (`validate_relaxation`): blocks on an unassessed result, an unbounded
   pulse, a contradicted prior or DC limit, data sets that contradict each other, a relaxation
   model that does not fit, an unidentified spectrum, an amplitude above the enclosing sphere or
@@ -155,9 +159,10 @@ and without coil-model error, 89 percent in one joint case. Larger pose or calib
 
 `recommend` and `AdaptivePlanner.followups()` propose a longer pulse, an extended window, and
 low-frequency stepped sine or multisine, aimed at the physics bound; earlier gates and higher
-frequencies for objects that are faster than the window; and more signal when noise is what is
-missing. `followups()` also predicts each on the bench model. A setting beyond the instrument
-limits stays in the list with what blocks it.
+frequencies for objects that are faster than the window, and also where the most that relaxations
+above the observable range can add accounts for a width above the tolerance (earlier gates for
+pulse data only); and more signal when noise is what is missing. `followups()` also predicts each
+on the bench model. A setting beyond the instrument limits stays in the list with what blocks it.
 
 `combined_assessment([pulse, low_frequency])` fits both data sets jointly with one unknown DC
 limit. Low frequencies measure the real part directly, so they identify it even without a prior.

@@ -16,7 +16,7 @@ from scipy.optimize import nnls
 
 from .conventions import axis, positive
 from .dsrf import td_kernel
-from .relaxation_bounds import ObjectPrior, RateBounds, rate_bounds
+from .relaxation_bounds import ObjectPrior, RateBounds, checked_bounds, rate_bounds
 
 IDENTIFIED = "identified"
 PARTIAL = "partially_identified"
@@ -505,7 +505,7 @@ def fit_profile(data, *, low_rate, high_rate=None, cap=None, per_decade=PER_DECA
 
 
 def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, tolerance=0.1, cap=None, bounded=True,
-                       per_decade=PER_DECADE, delta_chi2=4.0):
+                       per_decade=PER_DECADE, delta_chi2=4.0, fast_from=None):
     """Profile intervals of the absolute spectrum and of the ideal step-off decay.
 
     `low_rate` is the slowest candidate. With a physics bound this is that bound. Without
@@ -513,10 +513,22 @@ def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, 
     part is then identified only if the data contain a spectrum, whose DC unknown absorbs
     anything slower. Real parts need a DC limit: fitted from a spectrum, or bounded from
     outside (`data.dc`), in which case its whole range belongs to the interval.
+    `fast_from` (with a cap): also give, per point, the most that relaxations at or above
+    this rate can move each value ("fast_reach"), so that their share of a width is known.
     """
     p = fit_profile(data, low_rate=low_rate, high_rate=high_rate, cap=cap, per_decade=per_decade, delta_chi2=delta_chi2)
     free = data.offset.shape[1] > 0
     out = {"fit": {"zeta": p.z, "c": p.c, "chi2": p.best, "rows": len(data.b), "birge": p.birge}}
+    fast = amp = None
+    if fast_from is not None and cap is not None:
+        # Largest total amplitude the data allow there. Times the largest weight there, it
+        # bounds what those terms add to a value, for every spectrum that fits.
+        fast = p.z >= float(fast_from)*(1-1e-9)
+        amp = p.functional(fast.astype(float))[2] if fast.any() else 0.0
+        out["fast_reach"] = {}
+
+    def reach(weights):
+        return amp*float(np.max(np.abs(weights[fast]), initial=0.0))
     if omega is not None:
         w = axis(omega, "omega")
         re, im = [], []
@@ -524,6 +536,9 @@ def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, 
             kr, ki = spectrum_weights(p.z, q)
             re.append(p.functional(kr, offset=1.0 if free else 0.0))
             im.append(p.functional(ki))
+            if fast is not None:
+                out["fast_reach"].setdefault("real", []).append(reach(kr))
+                out["fast_reach"].setdefault("imag", []).append(reach(ki))
         re, im = np.array(re), np.array(im)
         known = free or data.dc is not None
         if not free and data.dc is not None:
@@ -540,6 +555,10 @@ def quantity_intervals(data, *, low_rate, high_rate=None, omega=None, t_s=None, 
         rows = np.array([p.functional(td_kernel(np.array([q]), p.z)[0]) for q in t])
         inside = (t >= 1/data.window[1]*(1-1e-9)) & (t <= 1/data.window[0]*(1+1e-9))
         out["decay"] = _curve(t, rows, np.abs(rows[:, 1]), tolerance, inside)
+        if fast is not None:
+            out["fast_reach"]["decay"] = [reach(td_kernel(np.array([q]), p.z)[0]) for q in t]
+    if fast is not None:
+        out["fast_reach"] = {k: np.asarray(v, float) for k, v in out["fast_reach"].items()}
     return out
 
 
@@ -612,6 +631,7 @@ class Assessment:
     tests: dict = field(default_factory=dict)
     curves: dict = field(default_factory=dict)
     ratios: dict = field(default_factory=dict)      # tensor level, per point; not serialised
+    fast_limited: bool = False                      # the fast side can account for a width; not serialised
 
     @property
     def bounded(self):
@@ -645,8 +665,9 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
     ranges and the others (principal directions) decide. The tensor-level status refers
     the widest interval to the largest principal value at that point; `principal` holds
     the status of each value against its own size, so a weak axis cannot hide behind a
-    strong one. prior: ObjectPrior, or bounds: RateBounds. Without either nothing limits
-    how slow a relaxation may be, and whatever depends on slow terms is `unidentified`.
+    strong one. prior: ObjectPrior, or bounds: RateBounds that still follow from their prior
+    (`checked_bounds`). Without either nothing limits how slow a relaxation may be, and
+    whatever depends on slow terms is `unidentified`.
     parts: the data sets behind joined blocks, tested for being the same object.
     test_prior: True, False, or the result of a `prior_test` on these very blocks.
     """
@@ -656,7 +677,7 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
         raise ValueError("no data")
     if prior is not None and not isinstance(prior, ObjectPrior):
         raise ValueError("ObjectPrior required")
-    b = bounds if bounds is not None else (None if prior is None else rate_bounds(prior))
+    b = checked_bounds(bounds) if bounds is not None else (None if prior is None else rate_bounds(prior))
     main = blocks.get("mean", next(iter(blocks.values())))
     values = {k: v for k, v in blocks.items() if k != "mean"} or {"mean": main}
     edge = main.window[0]
@@ -694,9 +715,12 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
     # What the physics excludes is not also "unobservable".
     fast = (float(max(obs[1] if obs is not None else top, possible)), np.inf)
     r = RateRanges(obs, slow, fast, float(b.lower) if bounded else None, r.grid, r.limit_m3, r.threshold_m3, r.criterion)
+    reach = {}
     for name, d in values.items():
-        q = quantity_intervals(d, low_rate=floor, omega=omega, t_s=t_s, tolerance=tolerance, cap=cap, bounded=bounded)
+        q = quantity_intervals(d, low_rate=floor, omega=omega, t_s=t_s, tolerance=tolerance, cap=cap, bounded=bounded,
+                               fast_from=fast[0] if bounded else None)
         curves[name] = {k: q[k] for k in ("real", "imag", "decay") if k in q}
+        reach[name] = q.get("fast_reach", {})
     status, bands, ratios, principal = {}, {}, {}, {}
     for key, name in (("real", "absolute_real"), ("imag", "imaginary"), ("decay", "step_decay")):
         have = {k: c[key] for k, c in curves.items() if key in c}
@@ -739,16 +763,28 @@ def assess(blocks, *, prior=None, bounds=None, omega=None, t_s=None, tolerance=0
                            f"{main.dc[2]:.3g} m^3")
         reasons.append("pulse-only data are insufficient for the absolute spectrum over the whole band" if pulse_only
                        else "the absolute spectrum is not identified over the whole band")
-        if bounded and slow is None:
-            reasons.append(f"relaxations faster than {fast[0]:.4g} rad/s leave little trace; only the amplitude bound limits them")
     if status.get("step_decay") not in (None, IDENTIFIED):
         reasons.append("the step-off decay is not identified at every time")
+    # The fast side is a cause only where taking away the most that its terms can add would
+    # bring a point that is too wide within the tolerance. Elsewhere the rest of the width is
+    # too large on its own.
+    limited = False
+    for key in ("real", "imag", "decay") if bounded else ():
+        have = {k: c[key] for k, c in curves.items() if key in c}
+        if not have:
+            continue
+        size = np.max([c.size for c in have.values()], axis=0)
+        for k, c in have.items():
+            wide = np.isfinite(c.ratio) & (c.half_width > tolerance*size)
+            limited = limited or bool(np.any(wide & (c.half_width-reach[k][key] <= tolerance*size)))
+    if bounded and slow is None and limited:
+        reasons.append(f"relaxations faster than {fast[0]:.4g} rad/s leave little trace; only the amplitude bound limits them")
     weak = [k for k, v in principal.items() if v.get("absolute_real", IDENTIFIED) != IDENTIFIED
             or v.get("imaginary", IDENTIFIED) != IDENTIFIED]
     if weak and len(principal) > 1:
         reasons.append("not identified on their own: "+", ".join(sorted(weak)))
     return Assessment(r, b, status, bands, principal, tuple(reasons), _assumed(b if bounded else None, main), missing,
-                      tuple(float(v) for v in main.window), main.domains, tests, curves, ratios)
+                      tuple(float(v) for v in main.window), main.domains, tests, curves, ratios, limited)
 
 
 def _assumed(bounds, data):
@@ -868,16 +904,19 @@ def recommend(assessment, limits=Limits(), *, coil_tau_s=None):
             add(kind, why, target=target, settings={"frequencies_hz": [float(q) for q in f]}, blocked=blocked,
                 partially_useful=bool(blocked and len(useful) >= 2), feasible_frequencies_hz=useful)
     if not complete and a.bounded and b.lower <= hi and not slow_side and not open_dc:
-        # Nothing is missing on the slow side: noise, or the fast end.
+        # Nothing is missing on the slow side: noise, or the fast end where the intervals show
+        # that it can account for the width. Earlier gates only for pulse data.
         add("more_signal", "the present data are too noisy for the stated tolerance: average longer, add poses or raise the "
             "drive inside its limit")
         gate, f = .3/hi, hi/(2*np.pi)
-        add("earlier_gates", "fast relaxations leave little trace; only the amplitude bound limits them", target=hi,
-            settings={"first_gate_s": float(gate)},
-            blocked=[f"needs {gate:.3g} s, below {limits.first_gate_s:.3g} s"] if gate < limits.first_gate_s else [])
-        add("higher_frequency", "fast relaxations leave little trace; only the amplitude bound limits them", target=hi,
-            settings={"frequencies_hz": [float(q) for q in np.geomspace(f, 10*f, 6)]},
-            blocked=[f"needs {10*f:.3g} Hz, above {limits.f_max_hz:.3g} Hz"] if 10*f > limits.f_max_hz else [])
+        if a.fast_limited and "td" in a.domains:
+            add("earlier_gates", "fast relaxations leave little trace; only the amplitude bound limits them", target=hi,
+                settings={"first_gate_s": float(gate)},
+                blocked=[f"needs {gate:.3g} s, below {limits.first_gate_s:.3g} s"] if gate < limits.first_gate_s else [])
+        if a.fast_limited:
+            add("higher_frequency", "fast relaxations leave little trace; only the amplitude bound limits them", target=hi,
+                settings={"frequencies_hz": [float(q) for q in np.geomspace(f, 10*f, 6)]},
+                blocked=[f"needs {10*f:.3g} Hz, above {limits.f_max_hz:.3g} Hz"] if 10*f > limits.f_max_hz else [])
     for q in out:
         q["fem_likely_slowest_rad_s"] = likely
     return sorted(out, key=lambda q: (not q["feasible"], not q.get("partially_useful", False)))
